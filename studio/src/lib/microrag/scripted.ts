@@ -1,9 +1,9 @@
 /** The README `demo` subcommand, with the same 4-D vectors. */
 
-import { SemanticCache } from "./cache";
-import { cosineSimilarity } from "./math";
-import { VectorIndex, type DocumentRecord } from "./index";
-import { crc32Ieee } from "./wal";
+import { SemanticCache } from "./cache.ts";
+import { cosineSimilarity } from "./math.ts";
+import { VectorIndex, type DocumentRecord } from "./index.ts";
+import { crc32Ieee } from "./wal.ts";
 
 export type DemoLine = { kind: "info" | "miss" | "hit"; text: string };
 
@@ -55,7 +55,7 @@ export function runScriptedDemo(threshold = 0.92): DemoLine[] {
   const missUs = (performance.now() - t0) * 1000;
   lines.push({
     kind: "miss",
-    text: `[2] Cold query — cache MISS in ${missUs.toFixed(1)} µs (best cached cosine ${miss.bestSimilarity < 0 ? "n/a" : miss.bestSimilarity.toFixed(4)}).\n    Top hit: ${top.id} (score ${top.score.toFixed(4)}, scanned ${searched.scanned}/${index.length})\n    Output: ${completion}`,
+    text: `[2] Cold query '${q1}': cache MISS in ${missUs.toFixed(1)} µs (best cached cosine ${miss.bestSimilarity < 0 ? "n/a" : miss.bestSimilarity.toFixed(4)}).\n    Top hit: ${top.id} (score ${top.score.toFixed(4)}, scanned ${searched.scanned}/${index.length})\n    Output: ${completion}`,
   });
 
   const q2 = "How does Linux seccomp-bpf sandbox syscalls?";
@@ -67,12 +67,12 @@ export function runScriptedDemo(threshold = 0.92): DemoLine[] {
   if (hit.hit) {
     lines.push({
       kind: "hit",
-      text: `[3] Paraphrase — semantic cache HIT in ${hitUs.toFixed(1)} µs.\n    Matched '${hit.hit.matchedQuery}' (cosine ${hit.hit.similarity.toFixed(4)} >= ${threshold.toFixed(2)}, probe ${sim.toFixed(4)})\n    Output: ${hit.hit.completion}`,
+      text: `[3] Paraphrase '${q2}': semantic cache HIT in ${hitUs.toFixed(1)} µs.\n    Matched '${hit.hit.matchedQuery}' (cosine ${hit.hit.similarity.toFixed(4)} >= ${threshold.toFixed(2)}, probe ${sim.toFixed(4)})\n    Output: ${hit.hit.completion}`,
     });
   } else {
     lines.push({
       kind: "miss",
-      text: `[3] Expected a cache hit but cosine was ${sim.toFixed(4)} against threshold ${threshold.toFixed(2)}.`,
+      text: `[3] Paraphrase '${q2}' missed: cosine was ${sim.toFixed(4)} against threshold ${threshold.toFixed(2)}.`,
     });
   }
   return lines;

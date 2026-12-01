@@ -8,6 +8,19 @@ In-memory vector index, semantic query cache, and write-ahead log for local RAG 
 
 Pure safe Rust (`#![forbid(unsafe_code)]`). No vector-database client and no vector-database server. You compute the embedding. On a cache miss the "answer" is a formatted top hit, not a language-model completion.
 
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="micro-rag Studio walkthrough showing semantic cache hit/miss, KD-tree benchmark, and CRC32 WAL verification" width="720" />
+</p>
+
+<details>
+<summary>Studio Desktop &amp; Mobile Captures</summary>
+
+| Desktop (`1440x900`) | Mobile (`390x844`) |
+| --- | --- |
+| <img src="docs/assets/desktop.png" alt="micro-rag Studio desktop view" width="520" /> | <img src="docs/assets/mobile.png" alt="micro-rag Studio mobile view" width="240" /> |
+
+</details>
+
 ## What you get
 
 - **Flat index.** Exact scan. Top-k kept in a heap of size k.
@@ -149,6 +162,10 @@ micro-rag/
 ├── .github/workflows/
 │   ├── ci.yml
 │   └── release.yml
+├── docs/assets/
+│   ├── demo.gif             # Interactive Studio walkthrough GIF
+│   ├── desktop.png          # Studio desktop screenshot (1440x900)
+│   └── mobile.png           # Studio mobile screenshot (390x844)
 ├── .gitignore
 ├── Cargo.lock
 ├── Cargo.toml
@@ -173,6 +190,9 @@ micro-rag/
 cargo test --all-targets --all-features
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
+
+# Studio playground checks
+cd studio && npm run lint && npm run typecheck && npm test && npm run build
 ```
 
 ## Contributing
@@ -191,7 +211,7 @@ Contributions, bug reports, and feature suggestions are welcome. For larger chan
 
 4. Open a Pull Request describing what changed and why (link any related issue).
 
-Keep the Rust crate's dependency footprint small (no database clients, HTTP servers, or ML runtimes). If modifying `studio/`, also run `cd studio && npm run typecheck && npm run build`.
+Keep the Rust crate's dependency footprint small (no database clients, HTTP servers, or ML runtimes). If modifying `studio/`, also run `cd studio && npm run lint && npm run typecheck && npm test && npm run build`.
 
 When reporting bugs, please include steps to reproduce, expected vs. actual behavior, and your environment details (OS and Rust toolchain version).
 

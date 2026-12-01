@@ -70,7 +70,7 @@ impl XorShift64 {
     }
 }
 
-fn run_demo(wal_path: PathBuf, threshold: f32) {
+fn run_demo(wal_path: PathBuf, threshold: f32) -> Result<(), Box<dyn std::error::Error>> {
     println!("=== micro-rag End-to-End Pipeline Demo ===");
     let _ = std::fs::remove_file(&wal_path);
 
@@ -81,8 +81,7 @@ fn run_demo(wal_path: PathBuf, threshold: f32) {
         128,
         threshold,
         Some(&wal_path),
-    )
-    .expect("Failed to initialize MicroRagEngine");
+    )?;
 
     let corpus = vec![
         DocumentRecord {
@@ -107,9 +106,9 @@ fn run_demo(wal_path: PathBuf, threshold: f32) {
     ];
 
     for doc in corpus {
-        engine.ingest(doc).expect("Failed to ingest document");
+        engine.ingest(doc)?;
     }
-    engine.index.rebuild_index().unwrap();
+    engine.index.rebuild_index()?;
     println!(
         "[1] Ingested {} documents into KD-Tree and flushed CRC32 frames to {:?}",
         engine.index.len(),
@@ -120,52 +119,61 @@ fn run_demo(wal_path: PathBuf, threshold: f32) {
     let q1_text = "How do seccomp filters isolate processes on Linux?";
     let q1_vec = vec![0.93, 0.24, 0.04, 0.02];
     let t0 = Instant::now();
-    match engine.query(q1_text, &q1_vec, 2).unwrap() {
+    match engine.query(q1_text, &q1_vec, 2)? {
         RagResponse::Retrieved {
             context,
             completion,
         } => {
             println!(
                 "[2] Cold Query (Cache MISS in {:?}):\n    Top Hit: {} (score: {:.4})\n    Output : {}",
-                     t0.elapsed(),
-                     context[0].id,
-                     context[0].score,
-                     completion
+                t0.elapsed(),
+                context[0].id,
+                context[0].score,
+                completion
             );
         }
-        _ => unreachable!(),
+        RagResponse::CacheHit(_) => {
+            return Err("Expected cache miss on initial cold query".into());
+        }
     }
 
     // Query 2: Paraphrased query with cosine similarity > 0.92 (Hits LRU Semantic Cache)
     let q2_text = "How does Linux seccomp-bpf sandbox syscalls?";
     let q2_vec = vec![0.96, 0.18, 0.06, 0.01];
     let t1 = Instant::now();
-    match engine.query(q2_text, &q2_vec, 2).unwrap() {
+    match engine.query(q2_text, &q2_vec, 2)? {
         RagResponse::CacheHit(hit) => {
             println!(
                 "[3] Paraphrased Query (Semantic Cache HIT in {:?}):\n    Matched: '{}' (cosine: {:.4} >= {:.2})\n    Output : {}",
-                     t1.elapsed(),
-                     hit.matched_query,
-                     hit.similarity,
-                     threshold,
-                     hit.completion
+                t1.elapsed(),
+                hit.matched_query,
+                hit.similarity,
+                threshold,
+                hit.completion
             );
         }
-        _ => panic!("Expected semantic cache hit!"),
+        RagResponse::Retrieved { .. } => {
+            return Err("Expected semantic cache hit on paraphrased query".into());
+        }
     }
 
     let _ = std::fs::remove_file(&wal_path);
+    Ok(())
 }
 
-fn run_bench(num_vectors: usize, dim: usize, top_k: usize) {
+fn run_bench(
+    num_vectors: usize,
+    dim: usize,
+    top_k: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "=== micro-rag Benchmark ({} vectors, {} dims, top-{}) ===",
         num_vectors, dim, top_k
     );
     let mut rng = XorShift64::new(42);
 
-    let mut flat_index = VectorIndex::new(dim, Metric::Cosine, IndexType::Flat).unwrap();
-    let mut kd_index = VectorIndex::new(dim, Metric::Cosine, IndexType::KdTree).unwrap();
+    let mut flat_index = VectorIndex::new(dim, Metric::Cosine, IndexType::Flat)?;
+    let mut kd_index = VectorIndex::new(dim, Metric::Cosine, IndexType::KdTree)?;
 
     for i in 0..num_vectors {
         let doc = DocumentRecord {
@@ -174,12 +182,12 @@ fn run_bench(num_vectors: usize, dim: usize, top_k: usize) {
             text: format!("Synthetic passage {}", i),
             metadata: BTreeMap::new(),
         };
-        flat_index.upsert(doc.clone()).unwrap();
-        kd_index.upsert(doc).unwrap();
+        flat_index.upsert(doc.clone())?;
+        kd_index.upsert(doc)?;
     }
 
     let build_start = Instant::now();
-    kd_index.rebuild_index().unwrap();
+    kd_index.rebuild_index()?;
     let build_time = build_start.elapsed();
 
     let num_queries = 100;
@@ -188,14 +196,14 @@ fn run_bench(num_vectors: usize, dim: usize, top_k: usize) {
     let flat_start = Instant::now();
     let mut flat_results = Vec::with_capacity(num_queries);
     for q in &queries {
-        flat_results.push(flat_index.search(q, top_k).unwrap());
+        flat_results.push(flat_index.search(q, top_k)?);
     }
     let flat_elapsed = flat_start.elapsed();
 
     let kd_start = Instant::now();
     let mut kd_results = Vec::with_capacity(num_queries);
     for q in &queries {
-        kd_results.push(kd_index.search(q, top_k).unwrap());
+        kd_results.push(kd_index.search(q, top_k)?);
     }
     let kd_elapsed = kd_start.elapsed();
 
@@ -223,19 +231,21 @@ fn run_bench(num_vectors: usize, dim: usize, top_k: usize) {
         top_k,
         recall
     );
+    Ok(())
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Demo {
             wal_path,
             threshold,
-        } => run_demo(wal_path, threshold),
+        } => run_demo(wal_path, threshold)?,
         Commands::Bench {
             num_vectors,
             dim,
             top_k,
-        } => run_bench(num_vectors, dim, top_k),
+        } => run_bench(num_vectors, dim, top_k)?,
     }
+    Ok(())
 }

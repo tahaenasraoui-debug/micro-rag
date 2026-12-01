@@ -1,10 +1,10 @@
 /**
  * Local hashing embedder so typed questions land in the same space as the corpus.
  * Topic axes keep paraphrases close; the hashing trick keeps distinct notes apart.
- * This is the demo's stand-in for an embedding model — retrieval itself is micro-rag.
+ * This is the demo's stand-in for an embedding model; retrieval itself is micro-rag.
  */
 
-import { l2Normalize } from "./math";
+import { l2Normalize } from "./math.ts";
 
 export const EMBED_DIM = 48;
 

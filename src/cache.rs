@@ -120,7 +120,7 @@ impl SemanticCache {
         if let Some(slot) = best_slot {
             self.promote_to_head(slot);
             self.total_hits += 1;
-            let node = self.nodes[slot].as_mut().unwrap();
+            let node = self.nodes[slot].as_mut().expect("Corrupted LRU arena slot");
             node.entry.hits += 1;
 
             return Ok(Some(CacheHit {
@@ -159,7 +159,7 @@ impl SemanticCache {
         let mut cursor = self.head;
 
         while let Some(idx) = cursor {
-            let node = self.nodes[idx].as_ref().unwrap();
+            let node = self.nodes[idx].as_ref().expect("Corrupted LRU arena slot");
             let sim = cosine_similarity(&query_embedding, &node.entry.query_embedding)?;
             if sim >= self.similarity_threshold && sim > best_sim {
                 best_sim = sim;
@@ -169,7 +169,7 @@ impl SemanticCache {
         }
 
         if let Some(slot) = existing_slot {
-            let node = self.nodes[slot].as_mut().unwrap();
+            let node = self.nodes[slot].as_mut().expect("Corrupted LRU arena slot");
             node.entry.query_text = query_text;
             node.entry.query_embedding = query_embedding;
             node.entry.completion = completion;
@@ -203,7 +203,10 @@ impl SemanticCache {
         };
 
         if let Some(old_head) = self.head {
-            self.nodes[old_head].as_mut().unwrap().prev = Some(slot);
+            self.nodes[old_head]
+                .as_mut()
+                .expect("Corrupted LRU arena slot")
+                .prev = Some(slot);
         }
         self.head = Some(slot);
         if self.tail.is_none() {
@@ -219,7 +222,7 @@ impl SemanticCache {
         let mut out = Vec::with_capacity(self.len);
         let mut cursor = self.head;
         while let Some(idx) = cursor {
-            let node = self.nodes[idx].as_ref().unwrap();
+            let node = self.nodes[idx].as_ref().expect("Corrupted LRU arena slot");
             out.push(&node.entry);
             cursor = node.next;
         }
@@ -228,23 +231,29 @@ impl SemanticCache {
 
     fn detach(&mut self, slot: usize) {
         let (prev, next) = {
-            let node = self.nodes[slot].as_ref().unwrap();
+            let node = self.nodes[slot].as_ref().expect("Corrupted LRU arena slot");
             (node.prev, node.next)
         };
 
         if let Some(p) = prev {
-            self.nodes[p].as_mut().unwrap().next = next;
+            self.nodes[p]
+                .as_mut()
+                .expect("Corrupted LRU arena slot")
+                .next = next;
         } else {
             self.head = next;
         }
 
         if let Some(n) = next {
-            self.nodes[n].as_mut().unwrap().prev = prev;
+            self.nodes[n]
+                .as_mut()
+                .expect("Corrupted LRU arena slot")
+                .prev = prev;
         } else {
             self.tail = prev;
         }
 
-        let node = self.nodes[slot].as_mut().unwrap();
+        let node = self.nodes[slot].as_mut().expect("Corrupted LRU arena slot");
         node.prev = None;
         node.next = None;
     }
@@ -257,12 +266,15 @@ impl SemanticCache {
 
         let old_head = self.head;
         {
-            let node = self.nodes[slot].as_mut().unwrap();
+            let node = self.nodes[slot].as_mut().expect("Corrupted LRU arena slot");
             node.prev = None;
             node.next = old_head;
         }
         if let Some(h) = old_head {
-            self.nodes[h].as_mut().unwrap().prev = Some(slot);
+            self.nodes[h]
+                .as_mut()
+                .expect("Corrupted LRU arena slot")
+                .prev = Some(slot);
         }
         self.head = Some(slot);
         if self.tail.is_none() {
