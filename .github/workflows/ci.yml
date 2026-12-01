@@ -58,10 +58,16 @@ jobs:
           cache-dependency-path: studio/package-lock.json
 
       - name: Install Studio Dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
+
+      - name: Lint Studio
+        run: npm run lint
 
       - name: Typecheck Studio
         run: npm run typecheck
+
+      - name: Test Studio
+        run: npm test
 
       - name: Build Studio
         run: npm run build

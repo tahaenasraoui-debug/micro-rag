@@ -4,7 +4,7 @@
   --color-bg: #13110e;
   --color-surface: #1e1a16;
   --color-fg: #f4efe7;
-  --color-muted: #a89b8d;
+  --color-muted: #b0a395;
   --color-copper: #e08a45;
   --color-ink: #1a120c;
   --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
@@ -15,6 +15,7 @@
   html {
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    scrollbar-color: #3d352d #13110e;
   }
 
   body {
@@ -36,6 +37,14 @@
   [role="button"]:not(:disabled),
   [role="radio"]:not(:disabled) {
     cursor: pointer;
+    transition: border-color 150ms ease-out, background-color 150ms ease-out, transform 120ms ease-out;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    button:not(:disabled):hover,
+    [role="radio"]:not(:disabled):hover {
+      border-color: rgba(224, 138, 69, 0.7);
+    }
   }
 
   :focus-visible {
@@ -51,5 +60,12 @@
   input[type="range"] {
     accent-color: var(--color-copper);
     width: 100%;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      transition-duration: 0.01ms !important;
+      animation-duration: 0.01ms !important;
+    }
   }
 }

@@ -1,6 +1,6 @@
 /** In-memory append-only WAL with the same IEEE CRC32 as micro-rag `storage.rs`. */
 
-import type { DocumentRecord } from "./index";
+import type { DocumentRecord } from "./index.ts";
 
 export function crc32Ieee(bytes: Uint8Array): number {
   let crc = 0xffffffff;

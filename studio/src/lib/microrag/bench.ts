@@ -1,4 +1,4 @@
-import { VectorIndex, type DocumentRecord } from "./index";
+import { VectorIndex, type DocumentRecord } from "./index.ts";
 
 const MASK = (1n << 64n) - 1n;
 

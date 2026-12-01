@@ -1,8 +1,8 @@
-import { SemanticCache } from "./cache";
-import { SEED_CORPUS } from "./corpus";
-import { EMBED_DIM, embedText } from "./embed";
-import { VectorIndex, type DocumentRecord, type IndexType } from "./index";
-import { corruptFrame, frameFromRecord, verifyFrame, type WalFrame } from "./wal";
+import { SemanticCache } from "./cache.ts";
+import { SEED_CORPUS } from "./corpus.ts";
+import { EMBED_DIM, embedText } from "./embed.ts";
+import { VectorIndex, type DocumentRecord, type IndexType } from "./index.ts";
+import { corruptFrame, frameFromRecord, verifyFrame, type WalFrame } from "./wal.ts";
 
 export type MapPoint = {
   id: string;

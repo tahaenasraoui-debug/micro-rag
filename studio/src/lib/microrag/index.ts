@@ -4,7 +4,7 @@
  * after unit-normalizing, then prunes with the current k-th radius.
  */
 
-import { cosineSimilarity, l2Normalize, magnitudeSq, squaredEuclidean, VectorError } from "./math";
+import { cosineSimilarity, l2Normalize, magnitudeSq, squaredEuclidean, VectorError } from "./math.ts";
 
 export type IndexType = "flat" | "kdtree";
 

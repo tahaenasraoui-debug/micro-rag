@@ -38,7 +38,7 @@ export function Studio() {
     }
     const timers = [1, 2, 3, 4].map((step) => window.setTimeout(() => setShown(step), 150 * step));
     return () => timers.forEach((id) => window.clearTimeout(id));
-  }, [snap.trace?.id]);
+  }, [snap.trace]);
 
   useEffect(() => {
     if (demoCursor <= 0 || demoCursor >= demoLines.length) return;
@@ -77,17 +77,19 @@ export function Studio() {
   const rate = snap.lookups === 0 ? 0 : snap.cacheHits / snap.lookups;
 
   return (
-    <div className="min-h-screen bg-bg text-fg">
+    <div className="min-h-dvh bg-bg text-fg">
       <div className="h-1 bg-copper" />
       <header className="border-b border-muted/25">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-3 sm:px-6">
           <div className="min-w-0">
             <p className="font-mono text-lg font-medium tracking-tight">micro-rag</p>
-            <p className="text-sm text-muted">In-memory vector engine</p>
+            <p className="text-sm text-muted">In-memory vector engine · browser playground</p>
           </div>
           <a
             href="https://github.com/tahaenasraoui-debug/micro-rag"
-            className="shrink-0 rounded-md border border-muted/30 px-3 py-2 font-mono text-xs tracking-widest text-fg uppercase"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex min-h-11 shrink-0 items-center rounded-md border border-muted/30 px-3.5 py-2 font-mono text-xs tracking-wider text-fg uppercase transition-colors hover:border-copper"
           >
             Rust source
           </a>
@@ -97,8 +99,7 @@ export function Studio() {
       <main className="mx-auto flex max-w-6xl flex-col gap-14 px-4 py-8 sm:px-6 sm:py-12">
         <section className="flex flex-col gap-6">
           <div className="max-w-3xl">
-            <p className="font-mono text-xs tracking-widest text-copper uppercase">Browser port of the library</p>
-            <h1 className="mt-3 text-3xl font-medium tracking-tight sm:text-5xl">
+            <h1 className="text-3xl font-medium tracking-tight sm:text-5xl">
               Same question, different words. Don’t pay for the answer twice.
             </h1>
             <p className="mt-4 max-w-2xl text-base text-muted sm:text-lg">
@@ -109,7 +110,7 @@ export function Studio() {
           </div>
 
           <form onSubmit={onSubmit} className="rounded-md border border-muted/25 bg-surface p-4 sm:p-6">
-            <label htmlFor="question" className="font-mono text-xs tracking-widest text-muted uppercase">
+            <label htmlFor="question" className="font-mono text-xs tracking-wider text-muted uppercase">
               Ask the notes
             </label>
             <div className="mt-2 flex flex-col gap-2 sm:flex-row">
@@ -119,12 +120,12 @@ export function Studio() {
                 onChange={(event) => setDraft(event.target.value)}
                 placeholder="How do seccomp filters isolate processes?"
                 autoComplete="off"
-                className="min-w-0 flex-1 rounded-md border border-muted/30 bg-bg px-3 py-3 text-base text-fg"
+                className="min-h-11 min-w-0 flex-1 rounded-md border border-muted/30 bg-bg px-3 py-2.5 text-base text-fg placeholder:text-muted/80"
               />
               <button
                 type="submit"
                 disabled={!draft.trim()}
-                className="rounded-md bg-copper px-5 py-3 text-base font-medium text-ink disabled:opacity-50"
+                className="min-h-11 rounded-md bg-copper px-5 py-2.5 text-base font-medium text-ink disabled:opacity-50"
               >
                 Search
               </button>

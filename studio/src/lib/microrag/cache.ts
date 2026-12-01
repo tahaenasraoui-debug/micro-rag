@@ -1,6 +1,6 @@
 /** Arena LRU semantic cache, ported from micro-rag `cache.rs`. */
 
-import { cosineSimilarity, VectorError } from "./math";
+import { cosineSimilarity, VectorError } from "./math.ts";
 
 export type CacheHit = {
   matchedQuery: string;
