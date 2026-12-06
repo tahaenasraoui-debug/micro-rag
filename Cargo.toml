@@ -1,23 +1,40 @@
 [package]
 name = "micro-rag"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["Mohamed Taha Enasraoui"]
-description = "In-memory vector index, semantic query cache, and write-ahead log for local RAG pipelines. Pure safe Rust, no vector-DB dependencies."
+description = "Pure safe Rust layered semantic caching engine and embedded high-dimensional vector index with crash-safe binary WAL and adversarial FPR evaluation."
 license = "MIT"
 repository = "https://github.com/tahaenasraoui-debug/micro-rag"
 readme = "README.md"
-keywords = ["vector-search", "rag", "semantic-cache", "wal", "embeddings"]
-categories = ["algorithms", "data-structures"]
+keywords = ["semantic-cache", "llm-cache", "vector-search", "hnsw", "wal"]
+categories = ["algorithms", "caching", "data-structures"]
+
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:serde_json"]
+
+[[bin]]
+name = "micro-rag"
+path = "src/main.rs"
+required-features = ["cli"]
 
 [dependencies]
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.5", features = ["derive"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", optional = true }
 thiserror = "1.0"
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+proptest = "1.5"
+serde_json = "1.0"
+
+[[bench]]
+name = "cache_and_index"
+harness = false
 
 [profile.release]
 opt-level = 3
-lto = "fat"
+lto = "thin"
 codegen-units = 1
-panic = "abort"

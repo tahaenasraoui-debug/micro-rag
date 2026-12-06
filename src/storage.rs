@@ -1,370 +1,1195 @@
+use crate::cache::{CacheScope, PersistedCacheEntry, SemanticCache, UsageMetadata};
 use crate::index::{DocumentRecord, VectorIndex};
-use crate::math::VectorError;
-use serde::{Deserialize, Serialize};
+use crate::math::{Metric, VectorError};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
+
+const WAL_MAGIC: &[u8; 8] = b"MRAGWAL2";
+const WAL_HEADER_LEN: u64 = 16;
+const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const WAL_VERSION: u16 = 2;
+
+static COMPACT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const fn build_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+static CRC32_TABLE: [u32; 256] = build_crc32_table();
+
+/// Table-driven IEEE 802.3 CRC32 checksum over raw bytes.
+#[inline]
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
+    }
+    !crc
+}
 
 #[derive(Error, Debug)]
 pub enum StorageError {
     #[error("I/O error during persistence: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Serialization error on WAL line {line}: {source}")]
-    Serialization {
-        line: usize,
-        source: serde_json::Error,
+    #[error("WAL is locked by another writer at {path:?}")]
+    Locked { path: PathBuf },
+    #[error("Invalid WAL header: {0}")]
+    InvalidHeader(String),
+    #[error("WAL header mismatch: expected dim={expected_dim} metric={expected_metric:?}, found dim={actual_dim} metric={actual_metric:?}")]
+    HeaderMismatch {
+        expected_dim: usize,
+        expected_metric: Metric,
+        actual_dim: usize,
+        actual_metric: Metric,
     },
-    #[error("Checksum mismatch on WAL line {line}: expected {expected}, computed {actual}")]
+    #[error("Corrupt WAL frame at byte offset {offset}: {reason}")]
+    CorruptFrame { offset: u64, reason: String },
+    #[error("Checksum mismatch at WAL byte offset {offset}: expected {expected:#010x}, computed {actual:#010x}")]
     ChecksumMismatch {
-        line: usize,
+        offset: u64,
         expected: u32,
         actual: u32,
     },
     #[error("Vector engine error during replay: {0}")]
     Vector(#[from] VectorError),
+    #[error("Semantic cache error during replay: {0}")]
+    Cache(#[from] crate::cache::CacheError),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncPolicy {
+    /// Calls `File::sync_data()` on every append.
+    #[default]
+    Always,
+    /// Calls `File::sync_data()` once every `N` appended frames.
+    EveryN(usize),
+    /// Flushes `BufWriter` to the OS page cache without calling `sync_data()`.
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecoveryMode {
+    /// Truncates incomplete or corrupt trailing frame at EOF while still failing on mid-log corruption.
+    #[default]
+    TruncateTornTail,
+    /// Fails immediately on any torn tail or checksum mismatch.
+    Strict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WalOptions {
+    pub sync_policy: SyncPolicy,
+    pub recovery_mode: RecoveryMode,
+    pub force_unlock: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReplayReport {
+    pub frames_replayed: usize,
+    pub truncated_bytes: u64,
+    pub corrupt_tail_repaired: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalInspectReport {
+    pub version: u16,
+    pub dim: usize,
+    pub metric: Metric,
+    pub file_bytes: u64,
+    pub total_frames: usize,
+    pub doc_upserts: usize,
+    pub doc_deletes: usize,
+    pub cache_puts: usize,
+    pub cache_invalidations: usize,
+    pub has_torn_tail: bool,
+    pub first_corrupt_offset: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum WalOperation {
-    Upsert(DocumentRecord),
+    UpsertDoc(DocumentRecord),
+    DeleteDoc(String),
+    CachePut(PersistedCacheEntry),
+    CacheDelete(u64),
+    CacheInvalidateTag(String),
+    CacheInvalidateScope(CacheScope),
+    CacheClear,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct WalFrame {
-    crc32: u32,
-    op: WalOperation,
+struct BinEncoder {
+    buf: Vec<u8>,
 }
 
-/// Computes a fast, dependency-free CRC32 (IEEE 802.3) checksum over a byte slice
-/// to detect torn writes or bit-rot in the append-only WAL.
-pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+impl BinEncoder {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(256),
         }
     }
-    !crc
+
+    fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        self.u32(bytes.len() as u32);
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn f32_slice(&mut self, slice: &[f32]) {
+        self.u32(slice.len() as u32);
+        for &val in slice {
+            self.buf.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+
+    fn btreemap(&mut self, map: &BTreeMap<String, String>) {
+        self.u32(map.len() as u32);
+        for (k, v) in map {
+            self.str(k);
+            self.str(v);
+        }
+    }
+
+    fn scope(&mut self, scope: &CacheScope) {
+        self.str(&scope.namespace);
+        self.str(&scope.model);
+        self.str(&scope.prompt_hash);
+        self.btreemap(&scope.params);
+    }
+
+    fn opt_u64(&mut self, v: Option<u64>) {
+        match v {
+            Some(x) => {
+                self.u8(1);
+                self.u64(x);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    fn usage(&mut self, u: UsageMetadata) {
+        self.u64(u.input_tokens);
+        self.u64(u.output_tokens);
+        self.u64(u.latency_ms);
+        self.u64(u.cost_micros);
+    }
+
+    fn string_vec(&mut self, items: &[String]) {
+        self.u32(items.len() as u32);
+        for s in items {
+            self.str(s);
+        }
+    }
 }
 
-/// Append-only Write-Ahead Log (WAL) backed by newline-delimited JSON frames with CRC32 integrity.
+struct BinDecoder<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    frame_offset: u64,
+}
+
+impl<'a> BinDecoder<'a> {
+    fn new(bytes: &'a [u8], frame_offset: u64) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            frame_offset,
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn err(&self, msg: impl Into<String>) -> StorageError {
+        StorageError::CorruptFrame {
+            offset: self.frame_offset,
+            reason: msg.into(),
+        }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], StorageError> {
+        if self.remaining() < n {
+            return Err(self.err(format!("unexpected EOF reading {n} bytes")));
+        }
+        let slice = &self.bytes[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, StorageError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, StorageError> {
+        let s = self.take(4)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, StorageError> {
+        let s = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn str(&mut self) -> Result<String, StorageError> {
+        let len = self.u32()? as usize;
+        if len > self.remaining() {
+            return Err(self.err(format!("string length {len} exceeds frame bounds")));
+        }
+        let raw = self.take(len)?;
+        std::str::from_utf8(raw)
+            .map(str::to_string)
+            .map_err(|e| self.err(format!("invalid UTF-8 string: {e}")))
+    }
+
+    fn f32_vec(&mut self) -> Result<Vec<f32>, StorageError> {
+        let count = self.u32()? as usize;
+        let needed = count
+            .checked_mul(4)
+            .ok_or_else(|| self.err("vector length overflow"))?;
+        if needed > self.remaining() {
+            return Err(self.err("vector length exceeds frame bounds"));
+        }
+        let raw = self.take(needed)?;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(*chunk));
+        }
+        Ok(out)
+    }
+
+    fn btreemap(&mut self) -> Result<BTreeMap<String, String>, StorageError> {
+        let count = self.u32()? as usize;
+        let mut map = BTreeMap::new();
+        for _ in 0..count {
+            let k = self.str()?;
+            let v = self.str()?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    fn scope(&mut self) -> Result<CacheScope, StorageError> {
+        Ok(CacheScope {
+            namespace: self.str()?,
+            model: self.str()?,
+            prompt_hash: self.str()?,
+            params: self.btreemap()?,
+        })
+    }
+
+    fn opt_u64(&mut self) -> Result<Option<u64>, StorageError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.u64()?)),
+            other => Err(self.err(format!("invalid Option tag {other}"))),
+        }
+    }
+
+    fn usage(&mut self) -> Result<UsageMetadata, StorageError> {
+        Ok(UsageMetadata {
+            input_tokens: self.u64()?,
+            output_tokens: self.u64()?,
+            latency_ms: self.u64()?,
+            cost_micros: self.u64()?,
+        })
+    }
+
+    fn string_vec(&mut self) -> Result<Vec<String>, StorageError> {
+        let count = self.u32()? as usize;
+        if count > self.remaining() {
+            return Err(self.err("string list count exceeds frame bounds"));
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.str()?);
+        }
+        Ok(out)
+    }
+}
+
+impl WalOperation {
+    fn encode(&self) -> Vec<u8> {
+        let mut enc = BinEncoder::new();
+        match self {
+            WalOperation::UpsertDoc(doc) => {
+                enc.u8(1);
+                enc.str(&doc.id);
+                enc.f32_slice(&doc.vector);
+                enc.str(&doc.text);
+                enc.btreemap(&doc.metadata);
+            }
+            WalOperation::DeleteDoc(id) => {
+                enc.u8(2);
+                enc.str(id);
+            }
+            WalOperation::CachePut(entry) => {
+                enc.u8(3);
+                enc.u64(entry.entry_id);
+                enc.scope(&entry.scope);
+                enc.str(&entry.query_text);
+                enc.f32_slice(&entry.query_embedding);
+                enc.str(&entry.completion);
+                enc.string_vec(&entry.tags);
+                enc.usage(entry.usage);
+                enc.u64(entry.created_at_ms);
+                enc.opt_u64(entry.expires_at_ms);
+                enc.u64(entry.hits);
+            }
+            WalOperation::CacheDelete(id) => {
+                enc.u8(4);
+                enc.u64(*id);
+            }
+            WalOperation::CacheInvalidateTag(tag) => {
+                enc.u8(5);
+                enc.str(tag);
+            }
+            WalOperation::CacheInvalidateScope(scope) => {
+                enc.u8(6);
+                enc.scope(scope);
+            }
+            WalOperation::CacheClear => {
+                enc.u8(7);
+            }
+        }
+        enc.buf
+    }
+
+    fn decode(bytes: &[u8], offset: u64) -> Result<Self, StorageError> {
+        let mut dec = BinDecoder::new(bytes, offset);
+        let tag = dec.u8()?;
+        let op = match tag {
+            1 => WalOperation::UpsertDoc(DocumentRecord {
+                id: dec.str()?,
+                vector: dec.f32_vec()?,
+                text: dec.str()?,
+                metadata: dec.btreemap()?,
+            }),
+            2 => WalOperation::DeleteDoc(dec.str()?),
+            3 => WalOperation::CachePut(PersistedCacheEntry {
+                entry_id: dec.u64()?,
+                scope: dec.scope()?,
+                query_text: dec.str()?,
+                query_embedding: dec.f32_vec()?,
+                completion: dec.str()?,
+                tags: dec.string_vec()?,
+                usage: dec.usage()?,
+                created_at_ms: dec.u64()?,
+                expires_at_ms: dec.opt_u64()?,
+                hits: dec.u64()?,
+            }),
+            4 => WalOperation::CacheDelete(dec.u64()?),
+            5 => WalOperation::CacheInvalidateTag(dec.str()?),
+            6 => WalOperation::CacheInvalidateScope(dec.scope()?),
+            7 => WalOperation::CacheClear,
+            other => {
+                return Err(StorageError::CorruptFrame {
+                    offset,
+                    reason: format!("unknown WAL operation tag {other}"),
+                })
+            }
+        };
+        if dec.remaining() != 0 {
+            return Err(StorageError::CorruptFrame {
+                offset,
+                reason: format!("{} trailing bytes in frame payload", dec.remaining()),
+            });
+        }
+        Ok(op)
+    }
+}
+
+fn lock_path_for(wal_path: &Path) -> PathBuf {
+    let mut os = wal_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn unique_compact_temp_path(wal_path: &Path) -> PathBuf {
+    let seq = COMPACT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut os = wal_path.as_os_str().to_os_string();
+    os.push(format!(".compact.{}.{}.tmp", std::process::id(), seq));
+    PathBuf::from(os)
+}
+
+struct WalLock {
+    path: PathBuf,
+}
+
+impl WalLock {
+    fn acquire(wal_path: &Path, force_unlock: bool) -> Result<Self, StorageError> {
+        let lock_path = lock_path_for(wal_path);
+        if force_unlock {
+            let _ = std::fs::remove_file(&lock_path);
+        }
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(StorageError::Locked { path: lock_path });
+            }
+            Err(e) => return Err(StorageError::Io(e)),
+        };
+        let _ = writeln!(file, "pid={}", std::process::id());
+        let _ = file.flush();
+        Ok(Self { path: lock_path })
+    }
+}
+
+impl Drop for WalLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn encode_header(dim: usize, metric: Metric) -> [u8; 16] {
+    let mut hdr = [0u8; 16];
+    hdr[..8].copy_from_slice(WAL_MAGIC);
+    hdr[8..12].copy_from_slice(&(dim as u32).to_le_bytes());
+    hdr[12] = metric.to_byte();
+    hdr
+}
+
+fn decode_header(hdr: &[u8; 16]) -> Result<(usize, Metric), StorageError> {
+    if &hdr[..8] != WAL_MAGIC {
+        return Err(StorageError::InvalidHeader(
+            "missing MRAGWAL2 magic header".into(),
+        ));
+    }
+    let dim = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    let metric = Metric::from_byte(hdr[12])
+        .ok_or_else(|| StorageError::InvalidHeader(format!("unknown metric byte {}", hdr[12])))?;
+    if dim == 0 {
+        return Err(StorageError::InvalidHeader(
+            "WAL header reports zero dimension".into(),
+        ));
+    }
+    Ok((dim, metric))
+}
+
+fn write_frame<W: Write>(writer: &mut W, op: &WalOperation) -> Result<(), StorageError> {
+    let payload = op.encode();
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(StorageError::CorruptFrame {
+            offset: 0,
+            reason: format!("frame payload {} exceeds MAX_FRAME_BYTES", payload.len()),
+        });
+    }
+    let crc = crc32_ieee(&payload);
+    writer.write_all(&(payload.len() as u32).to_le_bytes())?;
+    writer.write_all(&crc.to_le_bytes())?;
+    writer.write_all(&payload)?;
+    Ok(())
+}
+
+/// Crash-safe Binary WAL v2 (`MRAGWAL2`) with table-driven CRC32 over raw on-disk payload
+/// bytes, advisory `.lock`, torn-tail recovery, configurable `SyncPolicy`, and Windows-safe
+/// atomic compaction.
 pub struct WalStorage {
     path: PathBuf,
-    writer: BufWriter<File>,
+    dim: usize,
+    metric: Metric,
+    options: WalOptions,
+    writer: Option<BufWriter<File>>,
+    pending_unsynced: usize,
+    _lock: WalLock,
 }
 
 impl WalStorage {
-    /// Opens or creates an append-only WAL file at `path`.
-    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, StorageError> {
+    /// Opens or initializes a Binary WAL v2 file with default options.
+    pub fn open<P: AsRef<Path>>(path: P, dim: usize, metric: Metric) -> Result<Self, StorageError> {
+        Self::open_with_options(path, dim, metric, WalOptions::default())
+    }
+
+    pub fn open_with_options<P: AsRef<Path>>(
+        path: P,
+        dim: usize,
+        metric: Metric,
+        options: WalOptions,
+    ) -> Result<Self, StorageError> {
+        if dim == 0 {
+            return Err(VectorError::EmptyVector.into());
+        }
         let path_buf = path.as_ref().to_path_buf();
+        if let Some(parent) = path_buf.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let lock = WalLock::acquire(&path_buf, options.force_unlock)?;
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path_buf)?;
+        let len = file.metadata()?.len();
+
+        if len == 0 {
+            let hdr = encode_header(dim, metric);
+            file.write_all(&hdr)?;
+            file.flush()?;
+            if matches!(options.sync_policy, SyncPolicy::Always) {
+                file.sync_data()?;
+            }
+        } else if len < WAL_HEADER_LEN {
+            let mut prefix = vec![0u8; len as usize];
+            file.seek(SeekFrom::Start(0))?;
+            file.read_exact(&mut prefix)?;
+            let magic_check = len.min(8) as usize;
+            let matches_magic = prefix[..magic_check] == WAL_MAGIC[..magic_check];
+            if matches_magic && options.recovery_mode == RecoveryMode::TruncateTornTail {
+                file.set_len(0)?;
+                file.seek(SeekFrom::Start(0))?;
+                file.write_all(&encode_header(dim, metric))?;
+                file.flush()?;
+                file.sync_data()?;
+            } else {
+                return Err(StorageError::InvalidHeader(format!(
+                    "truncated header ({len} bytes)"
+                )));
+            }
+        } else {
+            let mut hdr = [0u8; 16];
+            file.seek(SeekFrom::Start(0))?;
+            file.read_exact(&mut hdr)?;
+            let (actual_dim, actual_metric) = decode_header(&hdr)?;
+            if actual_dim != dim || actual_metric != metric {
+                return Err(StorageError::HeaderMismatch {
+                    expected_dim: dim,
+                    expected_metric: metric,
+                    actual_dim,
+                    actual_metric,
+                });
+            }
+        }
+        drop(file);
+
+        let writer = Self::open_append_writer(&path_buf)?;
+        Ok(Self {
+            path: path_buf,
+            dim,
+            metric,
+            options,
+            writer: Some(writer),
+            pending_unsynced: 0,
+            _lock: lock,
+        })
+    }
+
+    fn open_append_writer(path: &Path) -> Result<BufWriter<File>, StorageError> {
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
-            .open(&path_buf)?;
-
-        Ok(Self {
-            path: path_buf,
-            writer: BufWriter::new(file),
-        })
+            .open(path)?;
+        Ok(BufWriter::new(file))
     }
 
-    /// Appends a document upsert operation to disk and flushes the OS buffer.
-    pub fn append_upsert(&mut self, record: &DocumentRecord) -> Result<(), StorageError> {
-        let op = WalOperation::Upsert(record.clone());
-        let payload = serde_json::to_vec(&op)
-            .map_err(|e| StorageError::Serialization { line: 0, source: e })?;
-        let checksum = crc32_ieee(&payload);
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 
-        let frame = WalFrame {
-            crc32: checksum,
-            op,
-        };
+    pub fn append(&mut self, op: &WalOperation) -> Result<(), StorageError> {
+        if self.writer.is_none() {
+            self.writer = Some(Self::open_append_writer(&self.path)?);
+        }
+        let writer = self.writer.as_mut().expect("writer initialized");
+        write_frame(writer, op)?;
+        writer.flush()?;
+        self.pending_unsynced += 1;
 
-        serde_json::to_writer(&mut self.writer, &frame)
-            .map_err(|e| StorageError::Serialization { line: 0, source: e })?;
-        self.writer.write_all(b"\n")?;
-        self.writer.flush()?;
+        match self.options.sync_policy {
+            SyncPolicy::Always => {
+                writer.get_ref().sync_data()?;
+                self.pending_unsynced = 0;
+            }
+            SyncPolicy::EveryN(n) if n > 0 && self.pending_unsynced >= n => {
+                writer.get_ref().sync_data()?;
+                self.pending_unsynced = 0;
+            }
+            SyncPolicy::EveryN(_) | SyncPolicy::None => {}
+        }
         Ok(())
     }
 
-    /// Replays all frames from the WAL into the provided `VectorIndex`, verifying CRC32 per frame.
-    pub fn replay_into(&self, index: &mut VectorIndex) -> Result<usize, StorageError> {
-        let file = File::open(&self.path)?;
-        let reader = BufReader::new(file);
-        let mut count = 0;
+    pub fn append_upsert(&mut self, record: &DocumentRecord) -> Result<(), StorageError> {
+        self.append(&WalOperation::UpsertDoc(record.clone()))
+    }
 
-        for (idx, line_res) in reader.lines().enumerate() {
-            let line_num = idx + 1;
-            let line = line_res?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
+    pub fn append_delete_doc(&mut self, id: &str) -> Result<(), StorageError> {
+        self.append(&WalOperation::DeleteDoc(id.to_string()))
+    }
 
-            let frame: WalFrame =
-                serde_json::from_str(trimmed).map_err(|e| StorageError::Serialization {
-                    line: line_num,
-                    source: e,
-                })?;
+    pub fn append_cache_put(&mut self, entry: &PersistedCacheEntry) -> Result<(), StorageError> {
+        self.append(&WalOperation::CachePut(entry.clone()))
+    }
 
-            let payload =
-                serde_json::to_vec(&frame.op).map_err(|e| StorageError::Serialization {
-                    line: line_num,
-                    source: e,
-                })?;
-            let computed_crc = crc32_ieee(&payload);
+    pub fn sync(&mut self) -> Result<(), StorageError> {
+        if let Some(ref mut writer) = self.writer {
+            writer.flush()?;
+            writer.get_ref().sync_data()?;
+            self.pending_unsynced = 0;
+        }
+        Ok(())
+    }
 
-            if computed_crc != frame.crc32 {
-                return Err(StorageError::ChecksumMismatch {
-                    line: line_num,
-                    expected: frame.crc32,
-                    actual: computed_crc,
+    /// Replays all frames into optional `VectorIndex` and/or `SemanticCache`.
+    /// Under `RecoveryMode::TruncateTornTail`, incomplete or corrupt trailing bytes at EOF
+    /// are truncated cleanly; mid-log corruption always returns an error.
+    pub fn replay(
+        &mut self,
+        mut index: Option<&mut VectorIndex>,
+        mut cache: Option<&mut SemanticCache>,
+    ) -> Result<ReplayReport, StorageError> {
+        if let Some(ref mut writer) = self.writer {
+            writer.flush()?;
+        }
+
+        let mut file = File::open(&self.path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < WAL_HEADER_LEN {
+            return Err(StorageError::InvalidHeader(format!(
+                "WAL shorter than header ({file_len} bytes)"
+            )));
+        }
+
+        let mut hdr = [0u8; 16];
+        file.read_exact(&mut hdr)?;
+        let (actual_dim, actual_metric) = decode_header(&hdr)?;
+        if actual_dim != self.dim || actual_metric != self.metric {
+            return Err(StorageError::HeaderMismatch {
+                expected_dim: self.dim,
+                expected_metric: self.metric,
+                actual_dim,
+                actual_metric,
+            });
+        }
+
+        let mut reader = BufReader::new(file);
+        let mut offset = WAL_HEADER_LEN;
+        let mut report = ReplayReport::default();
+
+        while offset < file_len {
+            let remaining = file_len - offset;
+            if remaining < 8 {
+                if self.options.recovery_mode == RecoveryMode::TruncateTornTail {
+                    drop(reader);
+                    self.truncate_tail(offset)?;
+                    report.truncated_bytes = remaining;
+                    report.corrupt_tail_repaired = true;
+                    break;
+                }
+                return Err(StorageError::CorruptFrame {
+                    offset,
+                    reason: "truncated frame header at EOF".into(),
                 });
             }
 
-            match frame.op {
-                WalOperation::Upsert(record) => {
-                    index.upsert(record)?;
-                    count += 1;
+            let mut frame_hdr = [0u8; 8];
+            reader.read_exact(&mut frame_hdr)?;
+            let payload_len =
+                u32::from_le_bytes([frame_hdr[0], frame_hdr[1], frame_hdr[2], frame_hdr[3]])
+                    as usize;
+            let expected_crc =
+                u32::from_le_bytes([frame_hdr[4], frame_hdr[5], frame_hdr[6], frame_hdr[7]]);
+
+            let after_hdr = file_len - (offset + 8);
+            if payload_len == 0 || payload_len > MAX_FRAME_BYTES {
+                return Err(StorageError::CorruptFrame {
+                    offset,
+                    reason: format!("invalid payload_len {payload_len}"),
+                });
+            }
+            if after_hdr < payload_len as u64 {
+                if self.options.recovery_mode == RecoveryMode::TruncateTornTail {
+                    drop(reader);
+                    self.truncate_tail(offset)?;
+                    report.truncated_bytes = file_len - offset;
+                    report.corrupt_tail_repaired = true;
+                    break;
+                }
+                return Err(StorageError::CorruptFrame {
+                    offset,
+                    reason: "truncated frame payload at EOF".into(),
+                });
+            }
+
+            let mut payload = vec![0u8; payload_len];
+            reader.read_exact(&mut payload)?;
+            let next_offset = offset + 8 + payload_len as u64;
+            let is_eof = next_offset == file_len;
+
+            let actual_crc = crc32_ieee(&payload);
+            if actual_crc != expected_crc {
+                if is_eof && self.options.recovery_mode == RecoveryMode::TruncateTornTail {
+                    drop(reader);
+                    self.truncate_tail(offset)?;
+                    report.truncated_bytes = file_len - offset;
+                    report.corrupt_tail_repaired = true;
+                    break;
+                }
+                return Err(StorageError::ChecksumMismatch {
+                    offset,
+                    expected: expected_crc,
+                    actual: actual_crc,
+                });
+            }
+
+            let op = match WalOperation::decode(&payload, offset) {
+                Ok(op) => op,
+                Err(err) => {
+                    if is_eof && self.options.recovery_mode == RecoveryMode::TruncateTornTail {
+                        drop(reader);
+                        self.truncate_tail(offset)?;
+                        report.truncated_bytes = file_len - offset;
+                        report.corrupt_tail_repaired = true;
+                        break;
+                    }
+                    return Err(err);
+                }
+            };
+
+            match op {
+                WalOperation::UpsertDoc(doc) => {
+                    if let Some(ref mut idx) = index {
+                        idx.upsert(doc)?;
+                    }
+                }
+                WalOperation::DeleteDoc(id) => {
+                    if let Some(ref mut idx) = index {
+                        idx.delete(&id);
+                    }
+                }
+                WalOperation::CachePut(entry) => {
+                    if let Some(ref mut c) = cache {
+                        c.restore_entry(entry)?;
+                    }
+                }
+                WalOperation::CacheDelete(id) => {
+                    if let Some(ref mut c) = cache {
+                        c.remove(id);
+                    }
+                }
+                WalOperation::CacheInvalidateTag(tag) => {
+                    if let Some(ref mut c) = cache {
+                        c.invalidate_tag(&tag);
+                    }
+                }
+                WalOperation::CacheInvalidateScope(scope) => {
+                    if let Some(ref mut c) = cache {
+                        c.invalidate_scope(&scope);
+                    }
+                }
+                WalOperation::CacheClear => {
+                    if let Some(ref mut c) = cache {
+                        c.clear();
+                    }
                 }
             }
+
+            offset = next_offset;
+            report.frames_replayed += 1;
         }
 
-        index.rebuild_index()?;
-        Ok(count)
+        Ok(report)
     }
 
-    /// Compacts the WAL by rewriting only the latest live state of documents in `index`.
-    pub fn compact(&mut self, index: &VectorIndex) -> Result<(), StorageError> {
-        let tmp_path = self.path.with_extension("wal.tmp");
-        {
+    pub fn replay_into(&mut self, index: &mut VectorIndex) -> Result<ReplayReport, StorageError> {
+        self.replay(Some(index), None)
+    }
+
+    fn truncate_tail(&mut self, new_len: u64) -> Result<(), StorageError> {
+        // Drop active append handle before truncating/reopening for cross-OS safety.
+        drop(self.writer.take());
+        let f = OpenOptions::new().write(true).open(&self.path)?;
+        f.set_len(new_len)?;
+        f.sync_all()?;
+        drop(f);
+        self.writer = Some(Self::open_append_writer(&self.path)?);
+        self.pending_unsynced = 0;
+        Ok(())
+    }
+
+    /// Atomically rewrites the WAL to contain only current live index docs and live cache entries.
+    /// Drops the active file handle before renaming so compaction succeeds on Windows as well as Unix.
+    pub fn compact(
+        &mut self,
+        index: Option<&VectorIndex>,
+        cache: Option<&SemanticCache>,
+    ) -> Result<(), StorageError> {
+        let tmp_path = unique_compact_temp_path(&self.path);
+        let write_result: Result<(), StorageError> = (|| {
             let tmp_file = OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
                 .open(&tmp_path)?;
             let mut tmp_writer = BufWriter::new(tmp_file);
+            tmp_writer.write_all(&encode_header(self.dim, self.metric))?;
 
-            for doc in index.documents() {
-                let op = WalOperation::Upsert(doc.clone());
-                let payload = serde_json::to_vec(&op)
-                    .map_err(|e| StorageError::Serialization { line: 0, source: e })?;
-                let frame = WalFrame {
-                    crc32: crc32_ieee(&payload),
-                    op,
-                };
-                serde_json::to_writer(&mut tmp_writer, &frame)
-                    .map_err(|e| StorageError::Serialization { line: 0, source: e })?;
-                tmp_writer.write_all(b"\n")?;
+            if let Some(idx) = index {
+                for doc in idx.documents() {
+                    write_frame(&mut tmp_writer, &WalOperation::UpsertDoc(doc.clone()))?;
+                }
             }
+            if let Some(c) = cache {
+                // Export oldest -> newest so replaying in order preserves MRU ordering!
+                let mut entries = c.export_live_entries();
+                entries.reverse();
+                for entry in entries {
+                    write_frame(&mut tmp_writer, &WalOperation::CachePut(entry))?;
+                }
+            }
+
             tmp_writer.flush()?;
+            tmp_writer.get_ref().sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
         }
 
-        std::fs::rename(&tmp_path, &self.path)?;
-        let reopened = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(&self.path)?;
-        self.writer = BufWriter::new(reopened);
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.flush();
+            drop(writer);
+        }
+
+        if let Err(err) = std::fs::rename(&tmp_path, &self.path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            self.writer = Self::open_append_writer(&self.path).ok();
+            return Err(err.into());
+        }
+
+        #[cfg(unix)]
+        {
+            let parent = self
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+
+        self.writer = Some(Self::open_append_writer(&self.path)?);
+        self.pending_unsynced = 0;
         Ok(())
+    }
+
+    /// Read-only inspection of a Binary WAL v2 file without acquiring a writer lock or modifying disk.
+    pub fn inspect(path: &Path) -> Result<WalInspectReport, StorageError> {
+        let file = File::open(path)?;
+        let file_bytes = file.metadata()?.len();
+        if file_bytes < WAL_HEADER_LEN {
+            return Err(StorageError::InvalidHeader(format!(
+                "file too small ({file_bytes} bytes)"
+            )));
+        }
+        let mut reader = BufReader::new(file);
+        let mut hdr = [0u8; 16];
+        reader.read_exact(&mut hdr)?;
+        let (dim, metric) = decode_header(&hdr)?;
+
+        let mut offset = WAL_HEADER_LEN;
+        let mut total_frames = 0;
+        let mut doc_upserts = 0;
+        let mut doc_deletes = 0;
+        let mut cache_puts = 0;
+        let mut cache_invalidations = 0;
+        let mut has_torn_tail = false;
+        let mut first_corrupt_offset = None;
+
+        while offset < file_bytes {
+            let remaining = file_bytes - offset;
+            if remaining < 8 {
+                has_torn_tail = true;
+                first_corrupt_offset = Some(offset);
+                break;
+            }
+            let mut frame_hdr = [0u8; 8];
+            reader.read_exact(&mut frame_hdr)?;
+            let payload_len =
+                u32::from_le_bytes([frame_hdr[0], frame_hdr[1], frame_hdr[2], frame_hdr[3]])
+                    as usize;
+            let expected_crc =
+                u32::from_le_bytes([frame_hdr[4], frame_hdr[5], frame_hdr[6], frame_hdr[7]]);
+
+            let after_hdr = file_bytes - (offset + 8);
+            if payload_len == 0 || payload_len > MAX_FRAME_BYTES {
+                first_corrupt_offset = Some(offset);
+                break;
+            }
+            if after_hdr < payload_len as u64 {
+                has_torn_tail = true;
+                first_corrupt_offset = Some(offset);
+                break;
+            }
+
+            let mut payload = vec![0u8; payload_len];
+            reader.read_exact(&mut payload)?;
+            let next_offset = offset + 8 + payload_len as u64;
+            let is_eof = next_offset == file_bytes;
+
+            if crc32_ieee(&payload) != expected_crc {
+                if is_eof {
+                    has_torn_tail = true;
+                }
+                first_corrupt_offset = Some(offset);
+                break;
+            }
+
+            match WalOperation::decode(&payload, offset) {
+                Ok(op) => {
+                    total_frames += 1;
+                    match op {
+                        WalOperation::UpsertDoc(_) => doc_upserts += 1,
+                        WalOperation::DeleteDoc(_) => doc_deletes += 1,
+                        WalOperation::CachePut(_) => cache_puts += 1,
+                        WalOperation::CacheDelete(_)
+                        | WalOperation::CacheInvalidateTag(_)
+                        | WalOperation::CacheInvalidateScope(_)
+                        | WalOperation::CacheClear => cache_invalidations += 1,
+                    }
+                }
+                Err(_) => {
+                    if is_eof {
+                        has_torn_tail = true;
+                    }
+                    first_corrupt_offset = Some(offset);
+                    break;
+                }
+            }
+            offset = next_offset;
+        }
+
+        Ok(WalInspectReport {
+            version: WAL_VERSION,
+            dim,
+            metric,
+            file_bytes,
+            total_frames,
+            doc_upserts,
+            doc_deletes,
+            cache_puts,
+            cache_invalidations,
+            has_torn_tail,
+            first_corrupt_offset,
+        })
+    }
+}
+
+impl Drop for WalStorage {
+    fn drop(&mut self) {
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.flush();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::{CacheConfig, CacheInsert};
     use crate::index::IndexType;
-    use crate::math::Metric;
-    use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    fn unique_temp_wal(label: &str) -> PathBuf {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "micro_rag_{}_{}_{}.wal",
+    fn temp_wal_path(label: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "micro_rag_v2_{}_{}_{}.wal",
             label,
             std::process::id(),
             seq
         ));
-        let _ = std::fs::remove_file(&path);
-        path
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(lock_path_for(&p));
+        p
+    }
+
+    fn cleanup_wal(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(lock_path_for(path));
     }
 
     #[test]
-    fn test_wal_append_replay_and_compaction() {
-        let temp_path = unique_temp_wal("append_replay_compact");
+    fn test_crc32_ieee_known_vector() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+    }
 
+    #[test]
+    fn test_binary_wal_append_replay_compact_docs_and_cache() {
+        let path = temp_wal_path("docs_cache_compact");
         {
-            let mut wal = WalStorage::open(&temp_path).unwrap();
-            let doc1 = DocumentRecord {
+            let mut wal = WalStorage::open(&path, 3, Metric::Cosine).unwrap();
+            wal.append_upsert(&DocumentRecord {
                 id: "k1".into(),
                 vector: vec![1.0, 0.0, 0.0],
                 text: "Initial v1".into(),
-                metadata: BTreeMap::new(),
-            };
-            let doc1_updated = DocumentRecord {
+                metadata: BTreeMap::from([("env".into(), "prod".into())]),
+            })
+            .unwrap();
+            wal.append_upsert(&DocumentRecord {
                 id: "k1".into(),
                 vector: vec![0.0, 1.0, 0.0],
                 text: "Updated v2".into(),
-                metadata: BTreeMap::new(),
-            };
-            wal.append_upsert(&doc1).unwrap();
-            wal.append_upsert(&doc1_updated).unwrap();
-        }
-
-        let mut recovered_index = VectorIndex::new(3, Metric::Cosine, IndexType::KdTree).unwrap();
-        let mut wal = WalStorage::open(&temp_path).unwrap();
-        let replayed = wal.replay_into(&mut recovered_index).unwrap();
-
-        assert_eq!(replayed, 2);
-        assert_eq!(recovered_index.len(), 1);
-        assert_eq!(recovered_index.documents()[0].text, "Updated v2");
-
-        // Compact and verify only 1 frame remains
-        wal.compact(&recovered_index).unwrap();
-        let mut post_compact_index = VectorIndex::new(3, Metric::Cosine, IndexType::Flat).unwrap();
-        let replayed_after = wal.replay_into(&mut post_compact_index).unwrap();
-        assert_eq!(replayed_after, 1);
-
-        let _ = std::fs::remove_file(&temp_path);
-    }
-
-    #[test]
-    fn test_wal_multikey_metadata_replay_is_deterministic() {
-        let temp_path = unique_temp_wal("multikey_metadata");
-
-        let expected_meta = BTreeMap::from([
-            ("zebra".into(), "last".into()),
-            ("alpha".into(), "first".into()),
-            ("middle".into(), "center".into()),
-            ("beta".into(), "second".into()),
-            ("omega".into(), "end".into()),
-            ("delta".into(), "fourth".into()),
-            ("gamma".into(), "third".into()),
-            ("kappa".into(), "tenth".into()),
-        ]);
-
-        {
-            let mut wal = WalStorage::open(&temp_path).unwrap();
-            let doc = DocumentRecord {
-                id: "multi-meta".into(),
-                vector: vec![0.6, 0.8, 0.0],
-                text: "Document with many metadata keys".into(),
-                metadata: expected_meta.clone(),
-            };
-            wal.append_upsert(&doc).unwrap();
-        }
-
-        // Replay repeatedly into fresh indices to ensure deterministic serialization and CRC32
-        for _ in 0..10 {
-            let mut idx = VectorIndex::new(3, Metric::Cosine, IndexType::Flat).unwrap();
-            let wal = WalStorage::open(&temp_path).unwrap();
-            let count = wal.replay_into(&mut idx).unwrap();
-            assert_eq!(count, 1);
-            assert_eq!(idx.documents()[0].metadata, expected_meta);
-        }
-
-        // Compact and replay again
-        let mut wal = WalStorage::open(&temp_path).unwrap();
-        let mut idx = VectorIndex::new(3, Metric::Cosine, IndexType::Flat).unwrap();
-        wal.replay_into(&mut idx).unwrap();
-        wal.compact(&idx).unwrap();
-
-        let mut post_compact = VectorIndex::new(3, Metric::Cosine, IndexType::Flat).unwrap();
-        assert_eq!(wal.replay_into(&mut post_compact).unwrap(), 1);
-        assert_eq!(post_compact.documents()[0].metadata, expected_meta);
-
-        let _ = std::fs::remove_file(&temp_path);
-    }
-
-    #[test]
-    fn test_wal_replay_detects_torn_tail() {
-        let temp_path = unique_temp_wal("torn_tail");
-
-        {
-            let mut wal = WalStorage::open(&temp_path).unwrap();
-            wal.append_upsert(&DocumentRecord {
-                id: "good-1".into(),
-                vector: vec![1.0, 0.0, 0.0],
-                text: "complete frame".into(),
-                metadata: BTreeMap::from([("k".into(), "v".into())]),
+                metadata: BTreeMap::from([("env".into(), "prod".into())]),
             })
             .unwrap();
-        }
+            wal.append_upsert(&DocumentRecord {
+                id: "k2".into(),
+                vector: vec![0.0, 0.0, 1.0],
+                text: "To be deleted".into(),
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+            wal.append_delete_doc("k2").unwrap();
 
-        // Simulate power loss / torn write on line 2
-        {
-            let mut file = OpenOptions::new().append(true).open(&temp_path).unwrap();
-            file.write_all(b"{\"crc32\":12345,\"op\":{\"Upsert\":{\"id\":\"truncated\"")
+            let mut cache = SemanticCache::new(CacheConfig::new(4, 3, 0.9)).unwrap();
+            cache
+                .insert(CacheInsert::new(
+                    CacheScope::new("ns1"),
+                    "How do I update?",
+                    vec![0.0, 1.0, 0.0],
+                    "Answer v2",
+                ))
                 .unwrap();
-            file.flush().unwrap();
+            for entry in cache.export_live_entries() {
+                wal.append_cache_put(&entry).unwrap();
+            }
         }
 
-        let wal = WalStorage::open(&temp_path).unwrap();
         let mut idx = VectorIndex::new(3, Metric::Cosine, IndexType::Flat).unwrap();
-        let err = wal.replay_into(&mut idx).unwrap_err();
-        assert!(
-            matches!(err, StorageError::Serialization { line: 2, .. }),
-            "expected Serialization error on line 2, got {err:?}"
-        );
-        // Earlier valid frame was applied to direct replay_into caller
-        assert_eq!(idx.len(), 1);
-        assert_eq!(idx.documents()[0].id, "good-1");
+        let mut cache = SemanticCache::new(CacheConfig::new(4, 3, 0.9)).unwrap();
+        {
+            let mut wal = WalStorage::open(&path, 3, Metric::Cosine).unwrap();
+            let rep = wal.replay(Some(&mut idx), Some(&mut cache)).unwrap();
+            assert_eq!(rep.frames_replayed, 5);
+            assert_eq!(idx.len(), 1);
+            assert_eq!(idx.get("k1").unwrap().text, "Updated v2");
+            assert_eq!(cache.len(), 1);
 
-        let _ = std::fs::remove_file(&temp_path);
+            wal.compact(Some(&idx), Some(&cache)).unwrap();
+        }
+
+        let report = WalStorage::inspect(&path).unwrap();
+        assert_eq!(report.total_frames, 2);
+        assert_eq!(report.doc_upserts, 1);
+        assert_eq!(report.cache_puts, 1);
+        assert!(!report.has_torn_tail);
+        cleanup_wal(&path);
     }
 
     #[test]
-    fn test_wal_replay_detects_crc_mismatch() {
-        let temp_path = unique_temp_wal("crc_mismatch");
-
+    fn test_torn_tail_truncates_cleanly_while_mid_log_corruption_fails() {
+        let path = temp_wal_path("torn_vs_mid");
         {
-            let mut wal = WalStorage::open(&temp_path).unwrap();
+            let mut wal = WalStorage::open(&path, 3, Metric::Cosine).unwrap();
             wal.append_upsert(&DocumentRecord {
                 id: "good-1".into(),
                 vector: vec![1.0, 0.0, 0.0],
-                text: "intact".into(),
+                text: "first".into(),
                 metadata: BTreeMap::new(),
             })
             .unwrap();
             wal.append_upsert(&DocumentRecord {
-                id: "corrupt-2".into(),
+                id: "good-2".into(),
                 vector: vec![0.0, 1.0, 0.0],
-                text: "original text".into(),
+                text: "second".into(),
                 metadata: BTreeMap::new(),
             })
             .unwrap();
         }
 
-        // Tamper with payload bytes on line 2 without updating its crc32
-        let content = std::fs::read_to_string(&temp_path).unwrap();
-        let tampered = content.replace("original text", "tampered text");
-        assert_ne!(content, tampered);
-        std::fs::write(&temp_path, tampered).unwrap();
-
-        let wal = WalStorage::open(&temp_path).unwrap();
-        let mut idx = VectorIndex::new(3, Metric::Cosine, IndexType::Flat).unwrap();
-        let err = wal.replay_into(&mut idx).unwrap_err();
-        match err {
-            StorageError::ChecksumMismatch {
-                line,
-                expected,
-                actual,
-            } => {
-                assert_eq!(line, 2);
-                assert_ne!(expected, actual);
-            }
-            other => panic!("expected ChecksumMismatch on line 2, got {other:?}"),
+        // Append torn trailing bytes -> TruncateTornTail repairs cleanly
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&[100, 0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD, 1, 2, 3])
+                .unwrap();
         }
 
-        let _ = std::fs::remove_file(&temp_path);
+        let inspect_before = WalStorage::inspect(&path).unwrap();
+        assert!(inspect_before.has_torn_tail);
+
+        {
+            let mut idx = VectorIndex::new(3, Metric::Cosine, IndexType::Flat).unwrap();
+            let mut wal = WalStorage::open(&path, 3, Metric::Cosine).unwrap();
+            let rep = wal.replay_into(&mut idx).unwrap();
+            assert_eq!(rep.frames_replayed, 2);
+            assert!(rep.corrupt_tail_repaired);
+            assert_eq!(rep.truncated_bytes, 11);
+            assert_eq!(idx.len(), 2);
+        }
+
+        // Flip a byte inside frame 1 (mid-log corruption) -> MUST error
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[25] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut idx = VectorIndex::new(3, Metric::Cosine, IndexType::Flat).unwrap();
+        let mut wal = WalStorage::open(&path, 3, Metric::Cosine).unwrap();
+        let err = wal.replay_into(&mut idx).unwrap_err();
+        assert!(matches!(err, StorageError::ChecksumMismatch { .. }));
+        drop(wal);
+        cleanup_wal(&path);
+    }
+
+    #[test]
+    fn test_advisory_lock_and_header_mismatch() {
+        let path = temp_wal_path("lock_header");
+        let wal = WalStorage::open(&path, 4, Metric::Cosine).unwrap();
+        assert!(matches!(
+            WalStorage::open(&path, 4, Metric::Cosine).err(),
+            Some(StorageError::Locked { .. })
+        ));
+        drop(wal);
+
+        assert!(matches!(
+            WalStorage::open(&path, 8, Metric::Cosine).err(),
+            Some(StorageError::HeaderMismatch { .. })
+        ));
+        cleanup_wal(&path);
     }
 }

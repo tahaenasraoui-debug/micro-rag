@@ -1,75 +1,856 @@
-use crate::math::{cosine_similarity, validate_finite, VectorError};
+use crate::hnsw::{HnswConfig, HnswGraph};
+use crate::math::{cosine_unit_unchecked, l2_normalize, validate_vector, Metric, VectorError};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CacheEntry {
-    pub query_text: String,
-    pub query_embedding: Vec<f32>,
-    pub completion: String,
-    pub hits: u64,
+#[derive(Error, Debug, Clone, PartialEq)]
+pub enum CacheError {
+    #[error("Cache capacity must be greater than 0")]
+    InvalidCapacity,
+    #[error("Similarity threshold must be finite and within 0.0..=1.0, got {0}")]
+    InvalidThreshold(f32),
+    #[error("Invalid HNSW configuration: {0}")]
+    InvalidHnswConfig(&'static str),
+    #[error("Vector error: {0}")]
+    Vector(#[from] VectorError),
+}
+
+/// Hard isolation boundary for cached entries (tenant, model, system prompt, and parameters).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CacheScope {
+    pub namespace: String,
+    pub model: String,
+    pub prompt_hash: String,
+    pub params: BTreeMap<String, String>,
+}
+
+impl CacheScope {
+    pub fn new(namespace: impl Into<String>) -> Self {
+        Self {
+            namespace: namespace.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.namespace = namespace.into();
+        self
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = model.into();
+        self
+    }
+
+    pub fn with_prompt_hash(mut self, prompt_hash: impl Into<String>) -> Self {
+        self.prompt_hash = prompt_hash.into();
+        self
+    }
+
+    pub fn with_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.params.insert(key.into(), value.into());
+        self
+    }
+}
+
+/// Optional cost & latency metadata recorded per cached entry for savings telemetry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageMetadata {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub latency_ms: u64,
+    pub cost_micros: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CacheIndexBackend {
+    Flat,
+    Hnsw(HnswConfig),
+    Auto { hnsw_promote_at: usize },
+}
+
+impl Default for CacheIndexBackend {
+    fn default() -> Self {
+        CacheIndexBackend::Auto {
+            hnsw_promote_at: 2_048,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CacheConfig {
+    pub capacity: usize,
+    pub dim: usize,
+    pub similarity_threshold: f32,
+    pub default_ttl: Option<Duration>,
+    pub index_backend: CacheIndexBackend,
+    pub normalize_exact_queries: bool,
+    pub high_confidence_bypass_guard: Option<f32>,
+}
+
+impl CacheConfig {
+    pub fn new(capacity: usize, dim: usize, similarity_threshold: f32) -> Self {
+        Self {
+            capacity,
+            dim,
+            similarity_threshold,
+            default_ttl: None,
+            index_backend: CacheIndexBackend::default(),
+            normalize_exact_queries: true,
+            high_confidence_bypass_guard: None,
+        }
+    }
+
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.default_ttl = Some(ttl);
+        self
+    }
+
+    pub fn with_backend(mut self, backend: CacheIndexBackend) -> Self {
+        self.index_backend = backend;
+        self
+    }
+
+    pub fn with_normalize_exact(mut self, normalize: bool) -> Self {
+        self.normalize_exact_queries = normalize;
+        self
+    }
+
+    pub fn with_high_confidence_bypass_guard(mut self, threshold: Option<f32>) -> Self {
+        self.high_confidence_bypass_guard = threshold;
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), CacheError> {
+        if self.dim == 0 {
+            return Err(CacheError::Vector(VectorError::EmptyVector));
+        }
+        if self.capacity == 0 {
+            return Err(CacheError::InvalidCapacity);
+        }
+        if !self.similarity_threshold.is_finite()
+            || !(0.0..=1.0).contains(&self.similarity_threshold)
+        {
+            return Err(CacheError::InvalidThreshold(self.similarity_threshold));
+        }
+        if let Some(bypass) = self.high_confidence_bypass_guard {
+            if !bypass.is_finite() || !(0.0..=1.0).contains(&bypass) {
+                return Err(CacheError::InvalidThreshold(bypass));
+            }
+        }
+        if let CacheIndexBackend::Hnsw(cfg) = self.index_backend {
+            cfg.validate().map_err(|e| match e {
+                VectorError::InvalidConfig(msg) => CacheError::InvalidHnswConfig(msg),
+                other => CacheError::Vector(other),
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Time source abstraction enabling deterministic TTL testing via `ManualClock`.
+pub trait Clock: Send + Sync {
+    fn now_ms(&self) -> u64;
+}
+
+#[derive(Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Debug)]
+pub struct ManualClock {
+    now_ms: AtomicU64,
+}
+
+impl ManualClock {
+    pub fn new(initial_ms: u64) -> Self {
+        Self {
+            now_ms: AtomicU64::new(initial_ms),
+        }
+    }
+
+    pub fn advance(&self, delta: Duration) {
+        self.now_ms
+            .fetch_add(delta.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    pub fn set_ms(&self, ms: u64) {
+        self.now_ms.store(ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GuardRejectionReason {
+    NegationMismatch,
+    AntonymConflict {
+        query_term: String,
+        cached_term: String,
+    },
+    NumericOrIdMismatch,
+    QuotedLiteralMismatch,
+    Custom(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardVerdict {
+    Allow,
+    Reject { reason: GuardRejectionReason },
+}
+
+/// Pluggable L3 semantic safety validator executed on candidate cache hits.
+pub trait CacheGuard: Send + Sync {
+    fn verify(&self, query_text: &str, matched_query: &str, similarity: f32) -> GuardVerdict;
+}
+
+/// Baseline no-op guard accepting any candidate above the cosine similarity threshold.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopGuard;
+
+impl CacheGuard for NoopGuard {
+    fn verify(&self, _query_text: &str, _matched_query: &str, _similarity: f32) -> GuardVerdict {
+        GuardVerdict::Allow
+    }
+}
+
+/// Deterministic L3 safety guard catching negation flips, antonym conflicts,
+/// numeric/ID substitutions, and quoted literal mismatches that raw cosine misses.
+#[derive(Debug, Clone)]
+pub struct HeuristicSafetyGuard {
+    pub check_negations: bool,
+    pub check_antonyms: bool,
+    pub check_numeric_tokens: bool,
+    pub check_quoted_literals: bool,
+}
+
+impl Default for HeuristicSafetyGuard {
+    fn default() -> Self {
+        Self {
+            check_negations: true,
+            check_antonyms: true,
+            check_numeric_tokens: true,
+            check_quoted_literals: true,
+        }
+    }
+}
+
+const NEGATION_TOKENS: &[&str] = &[
+    "not",
+    "no",
+    "never",
+    "without",
+    "cannot",
+    "can't",
+    "cant",
+    "don't",
+    "dont",
+    "doesn't",
+    "doesnt",
+    "didn't",
+    "didnt",
+    "isn't",
+    "isnt",
+    "aren't",
+    "arent",
+    "wasn't",
+    "wasnt",
+    "weren't",
+    "werent",
+    "won't",
+    "wont",
+    "wouldn't",
+    "wouldnt",
+    "shouldn't",
+    "shouldnt",
+    "couldn't",
+    "couldnt",
+    "haven't",
+    "havent",
+    "hasn't",
+    "hasnt",
+    "hadn't",
+    "hadnt",
+    "mustn't",
+    "neither",
+    "nor",
+    "none",
+    "nothing",
+    "nowhere",
+    "hardly",
+    "barely",
+];
+
+const ANTONYM_PAIRS: &[(&str, &str)] = &[
+    ("enable", "disable"),
+    ("enabled", "disabled"),
+    ("enabling", "disabling"),
+    ("start", "stop"),
+    ("started", "stopped"),
+    ("starting", "stopping"),
+    ("allow", "deny"),
+    ("allow", "block"),
+    ("allowed", "denied"),
+    ("allowed", "blocked"),
+    ("add", "remove"),
+    ("added", "removed"),
+    ("adding", "removing"),
+    ("create", "delete"),
+    ("created", "deleted"),
+    ("creating", "deleting"),
+    ("install", "uninstall"),
+    ("installed", "uninstalled"),
+    ("open", "close"),
+    ("opened", "closed"),
+    ("increase", "decrease"),
+    ("increment", "decrement"),
+    ("encrypt", "decrypt"),
+    ("encrypted", "decrypted"),
+    ("lock", "unlock"),
+    ("locked", "unlocked"),
+    ("up", "down"),
+    ("online", "offline"),
+    ("healthy", "unhealthy"),
+    ("working", "broken"),
+    ("working", "failing"),
+    ("pass", "fail"),
+    ("connect", "disconnect"),
+    ("grant", "revoke"),
+    ("true", "false"),
+    ("min", "max"),
+    ("minimum", "maximum"),
+    ("include", "exclude"),
+    ("before", "after"),
+    ("asc", "desc"),
+    ("ascending", "descending"),
+    ("read", "write"),
+];
+
+fn tokenize_lower(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_matches('\'').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn negation_count(tokens: &[String]) -> usize {
+    tokens
+        .iter()
+        .filter(|t| NEGATION_TOKENS.contains(&t.as_str()))
+        .count()
+}
+
+fn extract_numeric_tokens(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .split_whitespace()
+        .filter_map(|raw| {
+            let trimmed = raw
+                .trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        ',' | ';' | ':' | '!' | '?' | '(' | ')' | '[' | ']' | '"' | '`'
+                    )
+                })
+                .trim_start_matches('#')
+                .trim_end_matches('.');
+            if !trimmed.is_empty() && trimmed.chars().any(|c| c.is_ascii_digit()) {
+                Some(trimmed.to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn extract_quoted_literals(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for delim in ['`', '"'] {
+        let mut inside = false;
+        let mut buf = String::new();
+        for ch in text.chars() {
+            if ch == delim {
+                if inside {
+                    let clean = buf.trim();
+                    if !clean.is_empty() {
+                        out.push(clean.to_string());
+                    }
+                    buf.clear();
+                    inside = false;
+                } else {
+                    inside = true;
+                }
+            } else if inside {
+                buf.push(ch);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+impl CacheGuard for HeuristicSafetyGuard {
+    fn verify(&self, query_text: &str, matched_query: &str, _similarity: f32) -> GuardVerdict {
+        let q_tokens = tokenize_lower(query_text);
+        let c_tokens = tokenize_lower(matched_query);
+
+        if self.check_negations
+            && (negation_count(&q_tokens) % 2) != (negation_count(&c_tokens) % 2)
+        {
+            return GuardVerdict::Reject {
+                reason: GuardRejectionReason::NegationMismatch,
+            };
+        }
+
+        if self.check_antonyms {
+            let q_set: HashSet<&str> = q_tokens.iter().map(String::as_str).collect();
+            let c_set: HashSet<&str> = c_tokens.iter().map(String::as_str).collect();
+            for &(a, b) in ANTONYM_PAIRS {
+                if q_set.contains(a)
+                    && c_set.contains(b)
+                    && !c_set.contains(a)
+                    && !q_set.contains(b)
+                {
+                    return GuardVerdict::Reject {
+                        reason: GuardRejectionReason::AntonymConflict {
+                            query_term: a.to_string(),
+                            cached_term: b.to_string(),
+                        },
+                    };
+                }
+                if q_set.contains(b)
+                    && c_set.contains(a)
+                    && !c_set.contains(b)
+                    && !q_set.contains(a)
+                {
+                    return GuardVerdict::Reject {
+                        reason: GuardRejectionReason::AntonymConflict {
+                            query_term: b.to_string(),
+                            cached_term: a.to_string(),
+                        },
+                    };
+                }
+            }
+        }
+
+        if self.check_numeric_tokens
+            && extract_numeric_tokens(query_text) != extract_numeric_tokens(matched_query)
+        {
+            return GuardVerdict::Reject {
+                reason: GuardRejectionReason::NumericOrIdMismatch,
+            };
+        }
+
+        if self.check_quoted_literals
+            && extract_quoted_literals(query_text) != extract_quoted_literals(matched_query)
+        {
+            return GuardVerdict::Reject {
+                reason: GuardRejectionReason::QuotedLiteralMismatch,
+            };
+        }
+
+        GuardVerdict::Allow
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HitLayer {
+    L1Exact,
+    L2Semantic,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CacheHit {
+    pub entry_id: u64,
     pub matched_query: String,
     pub completion: String,
     pub similarity: f32,
+    pub layer: HitLayer,
     pub total_hits: u64,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CacheLookup {
+    pub hit: Option<CacheHit>,
+    pub best_similarity: Option<f32>,
+    pub guard_rejected: Option<GuardRejectionReason>,
 }
 
 #[derive(Debug, Clone)]
-struct ArenaNode {
-    entry: CacheEntry,
+pub struct CacheInsert {
+    pub scope: CacheScope,
+    pub query_text: String,
+    pub query_embedding: Vec<f32>,
+    pub completion: String,
+    pub tags: Vec<String>,
+    pub ttl: Option<Duration>,
+    pub usage: UsageMetadata,
+}
+
+impl CacheInsert {
+    pub fn new(
+        scope: CacheScope,
+        query_text: impl Into<String>,
+        query_embedding: Vec<f32>,
+        completion: impl Into<String>,
+    ) -> Self {
+        Self {
+            scope,
+            query_text: query_text.into(),
+            query_embedding,
+            completion: completion.into(),
+            tags: Vec::new(),
+            ttl: None,
+            usage: UsageMetadata::default(),
+        }
+    }
+
+    pub fn with_tags<I, S>(mut self, tags: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.tags = tags.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = Some(ttl);
+        self
+    }
+
+    pub fn with_usage(mut self, usage: UsageMetadata) -> Self {
+        self.usage = usage;
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedCacheEntry {
+    pub entry_id: u64,
+    pub scope: CacheScope,
+    pub query_text: String,
+    pub query_embedding: Vec<f32>,
+    pub completion: String,
+    pub tags: Vec<String>,
+    pub usage: UsageMetadata,
+    pub created_at_ms: u64,
+    pub expires_at_ms: Option<u64>,
+    pub hits: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheStats {
+    pub total_lookups: u64,
+    pub l1_exact_hits: u64,
+    pub l2_semantic_hits: u64,
+    pub misses: u64,
+    pub guard_rejections: u64,
+    pub ttl_expirations: u64,
+    pub tag_invalidations: u64,
+    pub scope_invalidations: u64,
+    pub lru_evictions: u64,
+    pub live_entries: usize,
+    pub active_scopes: usize,
+    pub estimated_input_tokens_saved: u64,
+    pub estimated_output_tokens_saved: u64,
+    pub estimated_cost_saved_micros: u64,
+    pub estimated_latency_saved_ms: u64,
+}
+
+impl CacheStats {
+    pub fn hit_rate(&self) -> f64 {
+        if self.total_lookups == 0 {
+            0.0
+        } else {
+            (self.l1_exact_hits + self.l2_semantic_hits) as f64 / self.total_lookups as f64
+        }
+    }
+
+    pub fn exact_hit_rate(&self) -> f64 {
+        if self.total_lookups == 0 {
+            0.0
+        } else {
+            self.l1_exact_hits as f64 / self.total_lookups as f64
+        }
+    }
+
+    pub fn semantic_hit_rate(&self) -> f64 {
+        if self.total_lookups == 0 {
+            0.0
+        } else {
+            self.l2_semantic_hits as f64 / self.total_lookups as f64
+        }
+    }
+}
+
+fn normalize_exact_key(query: &str, normalize: bool) -> String {
+    if !normalize {
+        return query.to_string();
+    }
+    query
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<String>>()
+        .join(" ")
+}
+
+#[derive(Debug, Clone)]
+struct EntrySlot {
+    entry_id: u64,
+    scope: CacheScope,
+    query_text: String,
+    exact_key: String,
+    unit_embedding: Vec<f32>,
+    completion: String,
+    tags: Vec<String>,
+    usage: UsageMetadata,
+    created_at_ms: u64,
+    expires_at_ms: Option<u64>,
+    hits: u64,
+    scope_slot: usize,
     prev: Option<usize>,
     next: Option<usize>,
 }
 
-/// An Arena-allocated Doubly-Linked-List LRU Semantic Cache.
-///
-/// Unlike key-value hash caches that require bit-identical query strings, `SemanticCache`
-/// computes the cosine similarity between an incoming query embedding and cached query vectors.
-/// If the best match meets or exceeds `similarity_threshold` (e.g. `0.92`), the node is promoted
-/// to the MRU (Most Recently Used) head in O(1) pointer swaps and the cached completion is returned.
-pub struct SemanticCache {
-    capacity: usize,
+/// Per-scope L2 vector store guaranteeing zero cross-scope candidate leakage.
+struct ScopeVecStore {
     dim: usize,
-    similarity_threshold: f32,
-    nodes: Vec<Option<ArenaNode>>,
+    slab: Vec<f32>,
+    arena_slots: Vec<Option<usize>>,
+    free_local: Vec<usize>,
+    live_count: usize,
+    tombstones: usize,
+    hnsw: Option<HnswGraph>,
+}
+
+impl ScopeVecStore {
+    fn new(dim: usize, backend: CacheIndexBackend) -> Self {
+        let hnsw = match backend {
+            CacheIndexBackend::Hnsw(cfg) => Some(
+                HnswGraph::new(dim, Metric::Cosine, cfg)
+                    .expect("validated HnswConfig on CacheConfig"),
+            ),
+            CacheIndexBackend::Auto { hnsw_promote_at: 0 } => Some(
+                HnswGraph::new(dim, Metric::Cosine, HnswConfig::default())
+                    .expect("default HnswConfig is valid"),
+            ),
+            _ => None,
+        };
+        Self {
+            dim,
+            slab: Vec::new(),
+            arena_slots: Vec::new(),
+            free_local: Vec::new(),
+            live_count: 0,
+            tombstones: 0,
+            hnsw,
+        }
+    }
+
+    fn insert_vector(
+        &mut self,
+        arena_slot: usize,
+        unit_vec: &[f32],
+        backend: CacheIndexBackend,
+        arena: &mut [Option<EntrySlot>],
+    ) -> usize {
+        if self.hnsw.is_none() {
+            if let CacheIndexBackend::Auto { hnsw_promote_at } = backend {
+                if self.live_count + 1 >= hnsw_promote_at.max(1) {
+                    self.promote_to_hnsw(arena);
+                }
+            }
+        }
+
+        if let Some(ref mut hnsw) = self.hnsw {
+            let local_slot = self.arena_slots.len();
+            self.arena_slots.push(Some(arena_slot));
+            self.slab.extend_from_slice(unit_vec);
+            self.live_count += 1;
+            hnsw.insert(local_slot, &self.slab);
+            return local_slot;
+        }
+
+        self.live_count += 1;
+        if let Some(reuse) = self.free_local.pop() {
+            let start = reuse * self.dim;
+            self.slab[start..start + self.dim].copy_from_slice(unit_vec);
+            self.arena_slots[reuse] = Some(arena_slot);
+            reuse
+        } else {
+            let local_slot = self.arena_slots.len();
+            self.arena_slots.push(Some(arena_slot));
+            self.slab.extend_from_slice(unit_vec);
+            local_slot
+        }
+    }
+
+    fn promote_to_hnsw(&mut self, arena: &mut [Option<EntrySlot>]) {
+        let cfg = HnswConfig::default();
+        self.rebuild_hnsw_compacted(cfg, arena);
+    }
+
+    fn rebuild_hnsw_compacted(&mut self, cfg: HnswConfig, arena: &mut [Option<EntrySlot>]) {
+        let mut live_pairs: Vec<(usize, Vec<f32>)> = Vec::with_capacity(self.live_count);
+        for (local_slot, maybe_arena) in self.arena_slots.iter().enumerate() {
+            if let Some(arena_slot) = maybe_arena {
+                let start = local_slot * self.dim;
+                live_pairs.push((*arena_slot, self.slab[start..start + self.dim].to_vec()));
+            }
+        }
+        self.slab.clear();
+        self.arena_slots.clear();
+        self.free_local.clear();
+        self.tombstones = 0;
+
+        let mut hnsw = HnswGraph::new(self.dim, Metric::Cosine, cfg).expect("validated HnswConfig");
+        for (new_local, (arena_slot, vec)) in live_pairs.into_iter().enumerate() {
+            self.slab.extend_from_slice(&vec);
+            self.arena_slots.push(Some(arena_slot));
+            if let Some(ref mut entry) = arena[arena_slot] {
+                entry.scope_slot = new_local;
+            }
+            hnsw.insert(new_local, &self.slab);
+        }
+        self.hnsw = Some(hnsw);
+    }
+
+    fn remove_slot(&mut self, local_slot: usize, arena: &mut [Option<EntrySlot>]) {
+        if self.arena_slots[local_slot].take().is_some() {
+            self.live_count -= 1;
+            if self.hnsw.is_none() {
+                self.free_local.push(local_slot);
+            } else {
+                self.tombstones += 1;
+                if self.tombstones > 64 && self.tombstones > self.live_count {
+                    let cfg = self
+                        .hnsw
+                        .as_ref()
+                        .map_or(HnswConfig::default(), HnswGraph::config);
+                    self.rebuild_hnsw_compacted(cfg, arena);
+                }
+            }
+        }
+    }
+
+    /// Returns up to `k` `(arena_slot, cosine_sim)` candidates sorted descending by similarity.
+    fn search_top_k(&self, unit_query: &[f32], k: usize) -> Vec<(usize, f32)> {
+        if self.live_count == 0 || k == 0 {
+            return Vec::new();
+        }
+        if let Some(ref hnsw) = self.hnsw {
+            let ef = hnsw.config().ef_search.max(k * 4);
+            let raw = hnsw.search(&self.slab, unit_query, k, Some(ef), |local| {
+                self.arena_slots[local].is_some()
+            });
+            let mut out: Vec<(usize, f32)> = raw
+                .into_iter()
+                .filter_map(|(local, _)| {
+                    let arena_slot = self.arena_slots[local]?;
+                    let start = local * self.dim;
+                    let sim =
+                        cosine_unit_unchecked(unit_query, &self.slab[start..start + self.dim]);
+                    Some((arena_slot, sim))
+                })
+                .collect();
+            out.sort_by(|a, b| b.1.total_cmp(&a.1));
+            return out;
+        }
+
+        let mut top: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
+        for (local, maybe_arena) in self.arena_slots.iter().enumerate() {
+            let Some(arena_slot) = *maybe_arena else {
+                continue;
+            };
+            let start = local * self.dim;
+            let sim = cosine_unit_unchecked(unit_query, &self.slab[start..start + self.dim]);
+            if top.len() < k || top.last().is_some_and(|w| sim > w.1) {
+                top.push((arena_slot, sim));
+                top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                if top.len() > k {
+                    top.pop();
+                }
+            }
+        }
+        top
+    }
+}
+
+/// Layered LRU Semantic Cache with L1 normalized exact-match, L2 per-scope HNSW/Flat
+/// vector similarity search, L3 semantic safety guards, TTL, and tag/scope invalidation.
+pub struct SemanticCache {
+    config: CacheConfig,
+    guard: Arc<dyn CacheGuard>,
+    clock: Arc<dyn Clock>,
+    arena: Vec<Option<EntrySlot>>,
     free_slots: Vec<usize>,
-    head: Option<usize>, // Most Recently Used (MRU)
-    tail: Option<usize>, // Least Recently Used (LRU)
+    head: Option<usize>,
+    tail: Option<usize>,
     len: usize,
-    total_lookups: u64,
-    total_hits: u64,
+    next_entry_id: u64,
+    entry_id_to_slot: HashMap<u64, usize>,
+    exact_map: HashMap<(CacheScope, String), usize>,
+    scopes: HashMap<CacheScope, ScopeVecStore>,
+    tag_index: HashMap<String, HashSet<usize>>,
+    stats: CacheStats,
 }
 
 impl SemanticCache {
-    pub fn new(
-        capacity: usize,
-        dim: usize,
-        similarity_threshold: f32,
-    ) -> Result<Self, VectorError> {
-        if dim == 0 {
-            return Err(VectorError::EmptyVector);
-        }
-        assert!(capacity > 0, "Cache capacity must be greater than 0");
-        assert!(
-            (0.0..=1.0).contains(&similarity_threshold),
-            "Similarity threshold must be between 0.0 and 1.0"
-        );
-
+    pub fn new(config: CacheConfig) -> Result<Self, CacheError> {
+        config.validate()?;
+        let cap = config.capacity;
         Ok(Self {
-            capacity,
-            dim,
-            similarity_threshold,
-            nodes: Vec::with_capacity(capacity),
+            config,
+            guard: Arc::new(HeuristicSafetyGuard::default()),
+            clock: Arc::new(SystemClock),
+            arena: Vec::with_capacity(cap.min(1024)),
             free_slots: Vec::new(),
             head: None,
             tail: None,
             len: 0,
-            total_lookups: 0,
-            total_hits: 0,
+            next_entry_id: 1,
+            entry_id_to_slot: HashMap::new(),
+            exact_map: HashMap::new(),
+            scopes: HashMap::new(),
+            tag_index: HashMap::new(),
+            stats: CacheStats::default(),
         })
+    }
+
+    pub fn with_guard(mut self, guard: Arc<dyn CacheGuard>) -> Self {
+        self.guard = guard;
+        self
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn config(&self) -> &CacheConfig {
+        &self.config
     }
 
     pub fn len(&self) -> usize {
@@ -80,182 +861,430 @@ impl SemanticCache {
         self.len == 0
     }
 
-    pub fn hit_rate(&self) -> f32 {
-        if self.total_lookups == 0 {
-            0.0
-        } else {
-            self.total_hits as f32 / self.total_lookups as f32
-        }
+    pub fn stats(&self) -> CacheStats {
+        let mut s = self.stats.clone();
+        s.live_entries = self.len;
+        s.active_scopes = self.scopes.len();
+        s
     }
 
-    /// Probes the cache for a semantically equivalent query embedding.
-    /// If the highest cosine similarity is `>= self.similarity_threshold`, promotes the entry
-    /// to MRU and returns `Ok(Some(CacheHit))`.
-    pub fn get(&mut self, query_embedding: &[f32]) -> Result<Option<CacheHit>, VectorError> {
-        if query_embedding.len() != self.dim {
-            return Err(VectorError::DimensionMismatch {
-                expected: self.dim,
-                actual: query_embedding.len(),
-            });
-        }
-        validate_finite(query_embedding)?;
-
-        self.total_lookups += 1;
-
-        let mut best_slot: Option<usize> = None;
-        let mut best_sim: f32 = -1.0;
-
-        // Walk from MRU (head) to LRU (tail) so ties naturally favor fresher entries
-        let mut cursor = self.head;
-        while let Some(idx) = cursor {
-            let node = self.nodes[idx].as_ref().expect("Corrupted LRU arena slot");
-            let sim = cosine_similarity(query_embedding, &node.entry.query_embedding)?;
-            if sim >= self.similarity_threshold && sim > best_sim {
-                best_sim = sim;
-                best_slot = Some(idx);
-            }
-            cursor = node.next;
+    /// L1 exact-match lookup runnable *before* calling an embedding model.
+    /// Counts toward `total_lookups` and `l1_exact_hits` only on a hit so callers can fall through
+    /// to L2 `lookup()` on `None` without double-counting misses.
+    pub fn lookup_exact(&mut self, scope: &CacheScope, query_text: &str) -> Option<CacheHit> {
+        let key = (
+            scope.clone(),
+            normalize_exact_key(query_text, self.config.normalize_exact_queries),
+        );
+        let slot = *self.exact_map.get(&key)?;
+        let now = self.clock.now_ms();
+        if self.is_slot_expired(slot, now) {
+            self.remove_arena_slot(slot);
+            self.stats.ttl_expirations += 1;
+            return None;
         }
 
-        if let Some(slot) = best_slot {
-            self.promote_to_head(slot);
-            self.total_hits += 1;
-            let node = self.nodes[slot].as_mut().expect("Corrupted LRU arena slot");
-            node.entry.hits += 1;
-
-            return Ok(Some(CacheHit {
-                matched_query: node.entry.query_text.clone(),
-                completion: node.entry.completion.clone(),
-                similarity: best_sim,
-                total_hits: node.entry.hits,
-            }));
-        }
-
-        Ok(None)
+        self.stats.total_lookups += 1;
+        self.stats.l1_exact_hits += 1;
+        self.promote_to_head(slot);
+        let entry = self.arena[slot]
+            .as_mut()
+            .expect("live exact_map slot exists");
+        entry.hits += 1;
+        let usage = entry.usage;
+        let hit = CacheHit {
+            entry_id: entry.entry_id,
+            matched_query: entry.query_text.clone(),
+            completion: entry.completion.clone(),
+            similarity: 1.0,
+            layer: HitLayer::L1Exact,
+            total_hits: entry.hits,
+            tags: entry.tags.clone(),
+        };
+        self.record_savings(usage);
+        Some(hit)
     }
 
-    /// Inserts a new query + completion into the cache, or updates and promotes an existing
-    /// entry if an existing vector is already within `>= similarity_threshold`.
-    /// Evicts the Least Recently Used (tail) entry if at capacity.
-    pub fn put(
+    /// Full L1 Exact -> L2 Per-Scope Vector Search -> L3 Safety Guard lookup.
+    /// Validates `embedding` before mutating lookup stats.
+    pub fn lookup(
         &mut self,
-        query_text: String,
-        query_embedding: Vec<f32>,
-        completion: String,
-    ) -> Result<(), VectorError> {
-        if query_embedding.len() != self.dim {
-            return Err(VectorError::DimensionMismatch {
-                expected: self.dim,
-                actual: query_embedding.len(),
+        scope: &CacheScope,
+        query_text: &str,
+        embedding: &[f32],
+    ) -> Result<CacheLookup, CacheError> {
+        validate_vector(embedding, self.config.dim, true)?;
+
+        if let Some(hit) = self.lookup_exact(scope, query_text) {
+            return Ok(CacheLookup {
+                hit: Some(hit),
+                best_similarity: Some(1.0),
+                guard_rejected: None,
             });
         }
-        validate_finite(&query_embedding)?;
-        // Validate non-zero magnitude
-        let _ = cosine_similarity(&query_embedding, &query_embedding)?;
 
-        // Check if a semantically identical entry already exists; if so, update in-place & promote
-        let mut existing_slot: Option<usize> = None;
-        let mut best_sim: f32 = -1.0;
-        let mut cursor = self.head;
+        self.stats.total_lookups += 1;
 
-        while let Some(idx) = cursor {
-            let node = self.nodes[idx].as_ref().expect("Corrupted LRU arena slot");
-            let sim = cosine_similarity(&query_embedding, &node.entry.query_embedding)?;
-            if sim >= self.similarity_threshold && sim > best_sim {
-                best_sim = sim;
-                existing_slot = Some(idx);
+        let mut unit_query = embedding.to_vec();
+        l2_normalize(&mut unit_query)?;
+
+        let now = self.clock.now_ms();
+        let candidates = match self.scopes.get(scope) {
+            Some(store) => store.search_top_k(&unit_query, 5),
+            None => {
+                self.stats.misses += 1;
+                return Ok(CacheLookup {
+                    hit: None,
+                    best_similarity: None,
+                    guard_rejected: None,
+                });
             }
-            cursor = node.next;
+        };
+
+        let mut best_sim: Option<f32> = None;
+        let mut first_guard_rejection: Option<GuardRejectionReason> = None;
+        let mut winning_slot: Option<(usize, f32)> = None;
+
+        for (arena_slot, sim) in candidates {
+            if self.is_slot_expired(arena_slot, now) {
+                self.remove_arena_slot(arena_slot);
+                self.stats.ttl_expirations += 1;
+                continue;
+            }
+            if best_sim.is_none() {
+                best_sim = Some(sim);
+            }
+            if sim < self.config.similarity_threshold {
+                break;
+            }
+
+            let bypass = self
+                .config
+                .high_confidence_bypass_guard
+                .is_some_and(|b| sim >= b);
+
+            if !bypass {
+                let matched_query = self.arena[arena_slot]
+                    .as_ref()
+                    .map(|e| e.query_text.as_str())
+                    .unwrap_or("");
+                if let GuardVerdict::Reject { reason } =
+                    self.guard.verify(query_text, matched_query, sim)
+                {
+                    if first_guard_rejection.is_none() {
+                        first_guard_rejection = Some(reason);
+                    }
+                    continue;
+                }
+            }
+
+            winning_slot = Some((arena_slot, sim));
+            break;
         }
 
-        if let Some(slot) = existing_slot {
-            let node = self.nodes[slot].as_mut().expect("Corrupted LRU arena slot");
-            node.entry.query_text = query_text;
-            node.entry.query_embedding = query_embedding;
-            node.entry.completion = completion;
+        if let Some((slot, sim)) = winning_slot {
+            self.stats.l2_semantic_hits += 1;
             self.promote_to_head(slot);
-            return Ok(());
+            let entry = self.arena[slot].as_mut().expect("winning slot is live");
+            entry.hits += 1;
+            let usage = entry.usage;
+            let hit = CacheHit {
+                entry_id: entry.entry_id,
+                matched_query: entry.query_text.clone(),
+                completion: entry.completion.clone(),
+                similarity: sim,
+                layer: HitLayer::L2Semantic,
+                total_hits: entry.hits,
+                tags: entry.tags.clone(),
+            };
+            self.record_savings(usage);
+            return Ok(CacheLookup {
+                hit: Some(hit),
+                best_similarity: best_sim,
+                guard_rejected: None,
+            });
         }
 
-        // Evict LRU tail if at capacity
-        if self.len == self.capacity {
-            self.evict_lru();
+        if first_guard_rejection.is_some() {
+            self.stats.guard_rejections += 1;
         }
-
-        let new_node = ArenaNode {
-            entry: CacheEntry {
-                query_text,
-                query_embedding,
-                completion,
-                hits: 0,
-            },
-            prev: None,
-            next: self.head,
-        };
-
-        let slot = if let Some(free_idx) = self.free_slots.pop() {
-            self.nodes[free_idx] = Some(new_node);
-            free_idx
-        } else {
-            let idx = self.nodes.len();
-            self.nodes.push(Some(new_node));
-            idx
-        };
-
-        if let Some(old_head) = self.head {
-            self.nodes[old_head]
-                .as_mut()
-                .expect("Corrupted LRU arena slot")
-                .prev = Some(slot);
-        }
-        self.head = Some(slot);
-        if self.tail.is_none() {
-            self.tail = Some(slot);
-        }
-        self.len += 1;
-
-        Ok(())
+        self.stats.misses += 1;
+        Ok(CacheLookup {
+            hit: None,
+            best_similarity: best_sim,
+            guard_rejected: first_guard_rejection,
+        })
     }
 
-    /// Returns cached queries ordered from Most Recently Used (MRU) to Least Recently Used (LRU).
-    pub fn iter_mru_to_lru(&self) -> Vec<&CacheEntry> {
+    /// Inserts a cache entry directly without rescanning existing vectors,
+    /// replacing any existing exact-key entry in the same scope and enforcing LRU capacity.
+    pub fn insert(&mut self, item: CacheInsert) -> Result<u64, CacheError> {
+        validate_vector(&item.query_embedding, self.config.dim, true)?;
+        let now = self.clock.now_ms();
+        let ttl = item.ttl.or(self.config.default_ttl);
+        let expires_at_ms = ttl.map(|d| now.saturating_add(d.as_millis() as u64));
+
+        let entry_id = self.next_entry_id;
+        self.next_entry_id += 1;
+
+        self.insert_internal(PersistedCacheEntry {
+            entry_id,
+            scope: item.scope,
+            query_text: item.query_text,
+            query_embedding: item.query_embedding,
+            completion: item.completion,
+            tags: item.tags,
+            usage: item.usage,
+            created_at_ms: now,
+            expires_at_ms,
+            hits: 0,
+        })?;
+
+        Ok(entry_id)
+    }
+
+    pub fn remove(&mut self, entry_id: u64) -> bool {
+        let Some(&slot) = self.entry_id_to_slot.get(&entry_id) else {
+            return false;
+        };
+        self.remove_arena_slot(slot).is_some()
+    }
+
+    /// Returns a persistable snapshot of a live entry by ID (for WAL persistence).
+    pub fn get_persisted(&self, entry_id: u64) -> Option<PersistedCacheEntry> {
+        let &slot = self.entry_id_to_slot.get(&entry_id)?;
+        let entry = self.arena[slot].as_ref()?;
+        Some(PersistedCacheEntry {
+            entry_id: entry.entry_id,
+            scope: entry.scope.clone(),
+            query_text: entry.query_text.clone(),
+            query_embedding: entry.unit_embedding.clone(),
+            completion: entry.completion.clone(),
+            tags: entry.tags.clone(),
+            usage: entry.usage,
+            created_at_ms: entry.created_at_ms,
+            expires_at_ms: entry.expires_at_ms,
+            hits: entry.hits,
+        })
+    }
+
+    pub fn invalidate_tag(&mut self, tag: &str) -> usize {
+        let Some(slots) = self.tag_index.remove(tag) else {
+            return 0;
+        };
+        let mut count = 0;
+        for slot in slots {
+            if self.remove_arena_slot(slot).is_some() {
+                count += 1;
+            }
+        }
+        self.stats.tag_invalidations += count as u64;
+        count
+    }
+
+    pub fn invalidate_scope(&mut self, scope: &CacheScope) -> usize {
+        let Some(store) = self.scopes.get(scope) else {
+            return 0;
+        };
+        let slots: Vec<usize> = store.arena_slots.iter().filter_map(|&s| s).collect();
+        let mut count = 0;
+        for slot in slots {
+            if self.remove_arena_slot(slot).is_some() {
+                count += 1;
+            }
+        }
+        self.stats.scope_invalidations += count as u64;
+        count
+    }
+
+    pub fn purge_expired(&mut self) -> usize {
+        let now = self.clock.now_ms();
+        let expired: Vec<usize> = self
+            .arena
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, maybe)| {
+                maybe
+                    .as_ref()
+                    .and_then(|e| e.expires_at_ms.filter(|&exp| now >= exp).map(|_| slot))
+            })
+            .collect();
+        let count = expired.len();
+        for slot in expired {
+            self.remove_arena_slot(slot);
+        }
+        self.stats.ttl_expirations += count as u64;
+        count
+    }
+
+    pub fn clear(&mut self) {
+        self.arena.clear();
+        self.free_slots.clear();
+        self.head = None;
+        self.tail = None;
+        self.len = 0;
+        self.entry_id_to_slot.clear();
+        self.exact_map.clear();
+        self.scopes.clear();
+        self.tag_index.clear();
+    }
+
+    /// Exports live non-expired entries ordered MRU -> LRU (used for WAL compaction).
+    pub fn export_live_entries(&self) -> Vec<PersistedCacheEntry> {
+        let now = self.clock.now_ms();
         let mut out = Vec::with_capacity(self.len);
         let mut cursor = self.head;
-        while let Some(idx) = cursor {
-            let node = self.nodes[idx].as_ref().expect("Corrupted LRU arena slot");
-            out.push(&node.entry);
-            cursor = node.next;
+        while let Some(slot) = cursor {
+            if let Some(entry) = self.arena[slot].as_ref() {
+                if !entry.expires_at_ms.is_some_and(|exp| now >= exp) {
+                    out.push(PersistedCacheEntry {
+                        entry_id: entry.entry_id,
+                        scope: entry.scope.clone(),
+                        query_text: entry.query_text.clone(),
+                        query_embedding: entry.unit_embedding.clone(),
+                        completion: entry.completion.clone(),
+                        tags: entry.tags.clone(),
+                        usage: entry.usage,
+                        created_at_ms: entry.created_at_ms,
+                        expires_at_ms: entry.expires_at_ms,
+                        hits: entry.hits,
+                    });
+                }
+                cursor = entry.next;
+            } else {
+                break;
+            }
         }
         out
     }
 
-    fn detach(&mut self, slot: usize) {
-        let (prev, next) = {
-            let node = self.nodes[slot].as_ref().expect("Corrupted LRU arena slot");
-            (node.prev, node.next)
+    /// Restores a persisted cache entry during WAL replay, skipping if already expired.
+    pub fn restore_entry(&mut self, entry: PersistedCacheEntry) -> Result<(), CacheError> {
+        validate_vector(&entry.query_embedding, self.config.dim, true)?;
+        let now = self.clock.now_ms();
+        if entry.expires_at_ms.is_some_and(|exp| now >= exp) {
+            self.next_entry_id = self.next_entry_id.max(entry.entry_id + 1);
+            return Ok(());
+        }
+        self.next_entry_id = self.next_entry_id.max(entry.entry_id + 1);
+        self.insert_internal(entry)
+    }
+
+    fn insert_internal(&mut self, entry: PersistedCacheEntry) -> Result<(), CacheError> {
+        let mut unit_vec = entry.query_embedding;
+        l2_normalize(&mut unit_vec)?;
+
+        let exact_key = normalize_exact_key(&entry.query_text, self.config.normalize_exact_queries);
+        let map_key = (entry.scope.clone(), exact_key.clone());
+
+        if let Some(&old_slot) = self.exact_map.get(&map_key) {
+            self.remove_arena_slot(old_slot);
+        }
+
+        if self.len == self.config.capacity {
+            self.purge_expired();
+            if self.len == self.config.capacity {
+                if let Some(lru_slot) = self.tail {
+                    self.remove_arena_slot(lru_slot);
+                    self.stats.lru_evictions += 1;
+                }
+            }
+        }
+
+        let arena_slot = self.free_slots.pop().unwrap_or_else(|| {
+            self.arena.push(None);
+            self.arena.len() - 1
+        });
+
+        let dim = self.config.dim;
+        let backend = self.config.index_backend;
+        let store = self
+            .scopes
+            .entry(entry.scope.clone())
+            .or_insert_with(|| ScopeVecStore::new(dim, backend));
+        let scope_slot = store.insert_vector(arena_slot, &unit_vec, backend, &mut self.arena);
+
+        let mut tags = entry.tags;
+        tags.sort();
+        tags.dedup();
+        for tag in &tags {
+            self.tag_index
+                .entry(tag.clone())
+                .or_default()
+                .insert(arena_slot);
+        }
+
+        let slot_data = EntrySlot {
+            entry_id: entry.entry_id,
+            scope: entry.scope,
+            query_text: entry.query_text,
+            exact_key,
+            unit_embedding: unit_vec,
+            completion: entry.completion,
+            tags,
+            usage: entry.usage,
+            created_at_ms: entry.created_at_ms,
+            expires_at_ms: entry.expires_at_ms,
+            hits: entry.hits,
+            scope_slot,
+            prev: None,
+            next: self.head,
         };
 
+        self.arena[arena_slot] = Some(slot_data);
+        if let Some(old_head) = self.head {
+            if let Some(ref mut h) = self.arena[old_head] {
+                h.prev = Some(arena_slot);
+            }
+        }
+        self.head = Some(arena_slot);
+        if self.tail.is_none() {
+            self.tail = Some(arena_slot);
+        }
+        self.len += 1;
+
+        self.entry_id_to_slot.insert(entry.entry_id, arena_slot);
+        self.exact_map.insert(map_key, arena_slot);
+        Ok(())
+    }
+
+    fn is_slot_expired(&self, slot: usize, now_ms: u64) -> bool {
+        self.arena[slot]
+            .as_ref()
+            .and_then(|e| e.expires_at_ms)
+            .is_some_and(|exp| now_ms >= exp)
+    }
+
+    fn record_savings(&mut self, usage: UsageMetadata) {
+        self.stats.estimated_input_tokens_saved += usage.input_tokens;
+        self.stats.estimated_output_tokens_saved += usage.output_tokens;
+        self.stats.estimated_cost_saved_micros += usage.cost_micros;
+        self.stats.estimated_latency_saved_ms += usage.latency_ms;
+    }
+
+    fn detach(&mut self, slot: usize) {
+        let (prev, next) = match self.arena[slot].as_ref() {
+            Some(node) => (node.prev, node.next),
+            None => return,
+        };
         if let Some(p) = prev {
-            self.nodes[p]
-                .as_mut()
-                .expect("Corrupted LRU arena slot")
-                .next = next;
+            if let Some(ref mut pn) = self.arena[p] {
+                pn.next = next;
+            }
         } else {
             self.head = next;
         }
-
         if let Some(n) = next {
-            self.nodes[n]
-                .as_mut()
-                .expect("Corrupted LRU arena slot")
-                .prev = prev;
+            if let Some(ref mut nn) = self.arena[n] {
+                nn.prev = prev;
+            }
         } else {
             self.tail = prev;
         }
-
-        let node = self.nodes[slot].as_mut().expect("Corrupted LRU arena slot");
-        node.prev = None;
-        node.next = None;
+        if let Some(ref mut node) = self.arena[slot] {
+            node.prev = None;
+            node.next = None;
+        }
     }
 
     fn promote_to_head(&mut self, slot: usize) {
@@ -263,18 +1292,15 @@ impl SemanticCache {
             return;
         }
         self.detach(slot);
-
         let old_head = self.head;
-        {
-            let node = self.nodes[slot].as_mut().expect("Corrupted LRU arena slot");
+        if let Some(ref mut node) = self.arena[slot] {
             node.prev = None;
             node.next = old_head;
         }
         if let Some(h) = old_head {
-            self.nodes[h]
-                .as_mut()
-                .expect("Corrupted LRU arena slot")
-                .prev = Some(slot);
+            if let Some(ref mut hn) = self.arena[h] {
+                hn.prev = Some(slot);
+            }
         }
         self.head = Some(slot);
         if self.tail.is_none() {
@@ -282,13 +1308,95 @@ impl SemanticCache {
         }
     }
 
-    fn evict_lru(&mut self) {
-        if let Some(lru_slot) = self.tail {
-            self.detach(lru_slot);
-            self.nodes[lru_slot] = None;
-            self.free_slots.push(lru_slot);
-            self.len -= 1;
+    fn remove_arena_slot(&mut self, arena_slot: usize) -> Option<EntrySlot> {
+        self.detach(arena_slot);
+        let entry = self.arena[arena_slot].take()?;
+        self.entry_id_to_slot.remove(&entry.entry_id);
+
+        let exact_key = (entry.scope.clone(), entry.exact_key.clone());
+        if self.exact_map.get(&exact_key) == Some(&arena_slot) {
+            self.exact_map.remove(&exact_key);
         }
+
+        for tag in &entry.tags {
+            if let Some(set) = self.tag_index.get_mut(tag) {
+                set.remove(&arena_slot);
+                if set.is_empty() {
+                    self.tag_index.remove(tag);
+                }
+            }
+        }
+
+        if let Some(store) = self.scopes.get_mut(&entry.scope) {
+            store.remove_slot(entry.scope_slot, &mut self.arena);
+            if store.live_count == 0 {
+                self.scopes.remove(&entry.scope);
+            }
+        }
+
+        self.free_slots.push(arena_slot);
+        self.len -= 1;
+        Some(entry)
+    }
+}
+
+/// Thread-safe `&self` wrapper around `SemanticCache` for concurrent multi-threaded services.
+pub struct ConcurrentSemanticCache {
+    inner: Mutex<SemanticCache>,
+}
+
+impl ConcurrentSemanticCache {
+    pub fn new(cache: SemanticCache) -> Self {
+        Self {
+            inner: Mutex::new(cache),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SemanticCache> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn lookup_exact(&self, scope: &CacheScope, query_text: &str) -> Option<CacheHit> {
+        self.lock().lookup_exact(scope, query_text)
+    }
+
+    pub fn lookup(
+        &self,
+        scope: &CacheScope,
+        query_text: &str,
+        embedding: &[f32],
+    ) -> Result<CacheLookup, CacheError> {
+        self.lock().lookup(scope, query_text, embedding)
+    }
+
+    pub fn insert(&self, item: CacheInsert) -> Result<u64, CacheError> {
+        self.lock().insert(item)
+    }
+
+    pub fn remove(&self, entry_id: u64) -> bool {
+        self.lock().remove(entry_id)
+    }
+
+    pub fn invalidate_tag(&self, tag: &str) -> usize {
+        self.lock().invalidate_tag(tag)
+    }
+
+    pub fn invalidate_scope(&self, scope: &CacheScope) -> usize {
+        self.lock().invalidate_scope(scope)
+    }
+
+    pub fn purge_expired(&self) -> usize {
+        self.lock().purge_expired()
+    }
+
+    pub fn clear(&self) {
+        self.lock().clear()
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        self.lock().stats()
     }
 }
 
@@ -297,136 +1405,189 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_semantic_cache_hit_and_threshold() {
-        let mut cache = SemanticCache::new(3, 3, 0.92).unwrap();
+    fn test_constructor_returns_errors_instead_of_panicking() {
+        assert_eq!(
+            SemanticCache::new(CacheConfig::new(0, 3, 0.9)).err(),
+            Some(CacheError::InvalidCapacity)
+        );
+        assert!(matches!(
+            SemanticCache::new(CacheConfig::new(4, 3, f32::NAN)).err(),
+            Some(CacheError::InvalidThreshold(_))
+        ));
+        assert!(matches!(
+            SemanticCache::new(CacheConfig::new(4, 3, 1.5)).err(),
+            Some(CacheError::InvalidThreshold(_))
+        ));
+        assert!(matches!(
+            SemanticCache::new(CacheConfig::new(4, 0, 0.9)).err(),
+            Some(CacheError::Vector(VectorError::EmptyVector))
+        ));
+    }
+
+    #[test]
+    fn test_l1_exact_l2_semantic_and_scope_isolation() {
+        let mut cache = SemanticCache::new(CacheConfig::new(8, 3, 0.92)).unwrap();
+        let tenant_a = CacheScope::new("tenant-a").with_model("gpt-4o-mini");
+        let tenant_b = CacheScope::new("tenant-b").with_model("gpt-4o-mini");
 
         cache
-            .put(
-                "How do I configure Arch Linux pacman mirrors?".into(),
-                vec![0.98, 0.15, 0.05],
-                "Use reflector to rank mirrors in /etc/pacman.d/mirrorlist.".into(),
+            .insert(
+                CacheInsert::new(
+                    tenant_a.clone(),
+                    "How do I configure pacman mirrors?",
+                    vec![0.98, 0.15, 0.05],
+                    "Use reflector.",
+                )
+                .with_usage(UsageMetadata {
+                    input_tokens: 100,
+                    output_tokens: 40,
+                    latency_ms: 420,
+                    cost_micros: 150,
+                }),
             )
             .unwrap();
 
-        // Paraphrased query with very close embedding (cosine similarity > 0.99)
-        let near_query = vec![0.97, 0.18, 0.06];
-        let hit = cache.get(&near_query).unwrap().expect("Should hit cache");
-        assert!(hit.similarity >= 0.92);
-        assert_eq!(hit.total_hits, 1);
+        // L1 normalized exact hit (extra spaces + different case)
+        let l1 = cache
+            .lookup_exact(&tenant_a, "  how DO i configure   pacman mirrors? ")
+            .unwrap();
+        assert_eq!(l1.layer, HitLayer::L1Exact);
+        assert_eq!(l1.completion, "Use reflector.");
 
-        // Orthogonal query (cosine similarity ~ 0.05) -> Cache Miss
-        let miss_query = vec![0.0, 0.1, 0.99];
-        assert!(cache.get(&miss_query).unwrap().is_none());
+        // L2 semantic hit in same scope
+        let l2 = cache
+            .lookup(
+                &tenant_a,
+                "Rank Arch mirrors with pacman",
+                &[0.97, 0.18, 0.06],
+            )
+            .unwrap();
+        assert_eq!(l2.hit.as_ref().unwrap().layer, HitLayer::L2Semantic);
+
+        // Tenant B must NEVER hit Tenant A's vectors even with identical embedding
+        let cross = cache
+            .lookup(
+                &tenant_b,
+                "How do I configure pacman mirrors?",
+                &[0.98, 0.15, 0.05],
+            )
+            .unwrap();
+        assert!(cross.hit.is_none());
+        assert_eq!(cross.best_similarity, None);
+
+        let stats = cache.stats();
+        assert_eq!(stats.l1_exact_hits, 1);
+        assert_eq!(stats.l2_semantic_hits, 1);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.estimated_input_tokens_saved, 200);
     }
 
     #[test]
-    fn test_lru_eviction_and_promotion_order() {
-        // Use a high threshold (0.95) so orthogonal basis embeddings remain distinct keys
-        let mut cache = SemanticCache::new(2, 3, 0.95).unwrap();
+    fn test_safety_guard_blocks_negations_antonyms_entities_and_quotes() {
+        let mut cache = SemanticCache::new(CacheConfig::new(8, 3, 0.90)).unwrap();
+        let scope = CacheScope::new("support");
 
-        // Insert Q1 and Q2
         cache
-            .put("Q1".into(), vec![1.0, 0.0, 0.0], "A1".into())
+            .insert(CacheInsert::new(
+                scope.clone(),
+                "How do I cancel my subscription?",
+                vec![0.99, 0.10, 0.0],
+                "Open billing settings and click Cancel.",
+            ))
             .unwrap();
         cache
-            .put("Q2".into(), vec![0.0, 1.0, 0.0], "A2".into())
+            .insert(CacheInsert::new(
+                scope.clone(),
+                "Where is order #1234?",
+                vec![0.0, 0.99, 0.10],
+                "Order #1234 ships tomorrow.",
+            ))
             .unwrap();
-
-        // Order is now: Q2 (MRU) -> Q1 (LRU)
-        assert_eq!(cache.iter_mru_to_lru()[0].query_text, "Q2");
-
-        // Access Q1 via slightly perturbed vector (sim > 0.99) to promote Q1 to MRU
-        let q1_probe = vec![0.99, 0.05, 0.0];
-        assert!(cache.get(&q1_probe).unwrap().is_some());
-
-        // Order is now: Q1 (MRU) -> Q2 (LRU)
-        assert_eq!(cache.iter_mru_to_lru()[0].query_text, "Q1");
-
-        // Insert Q3 -> Should evict Q2 (the current LRU)
         cache
-            .put("Q3".into(), vec![0.0, 0.0, 1.0], "A3".into())
+            .insert(CacheInsert::new(
+                scope.clone(),
+                "Show docs for `foo.rs`",
+                vec![0.0, 0.10, 0.99],
+                "foo.rs handles math.",
+            ))
             .unwrap();
 
-        assert_eq!(cache.len(), 2);
-        let remaining: Vec<&str> = cache
-            .iter_mru_to_lru()
-            .iter()
-            .map(|e| e.query_text.as_str())
-            .collect();
-        assert_eq!(remaining, vec!["Q3", "Q1"]);
-        assert!(cache.get(&[0.0, 1.0, 0.0]).unwrap().is_none());
+        let neg = cache
+            .lookup(
+                &scope,
+                "How do I NOT cancel my subscription?",
+                &[0.98, 0.12, 0.0],
+            )
+            .unwrap();
+        assert!(neg.hit.is_none());
+        assert_eq!(
+            neg.guard_rejected,
+            Some(GuardRejectionReason::NegationMismatch)
+        );
+
+        let id_swap = cache
+            .lookup(&scope, "Where is order #5678?", &[0.0, 0.98, 0.12])
+            .unwrap();
+        assert!(id_swap.hit.is_none());
+        assert_eq!(
+            id_swap.guard_rejected,
+            Some(GuardRejectionReason::NumericOrIdMismatch)
+        );
+
+        let quote_swap = cache
+            .lookup(&scope, "Show docs for `bar.rs`", &[0.0, 0.12, 0.98])
+            .unwrap();
+        assert!(quote_swap.hit.is_none());
+        assert_eq!(
+            quote_swap.guard_rejected,
+            Some(GuardRejectionReason::QuotedLiteralMismatch)
+        );
     }
 
     #[test]
-    fn test_put_overwrites_similar_entry_and_promotes_to_mru() {
-        let mut cache = SemanticCache::new(3, 3, 0.92).unwrap();
+    fn test_ttl_expiration_and_tag_invalidation() {
+        let clock = Arc::new(ManualClock::new(1_000));
+        let mut cache =
+            SemanticCache::new(CacheConfig::new(4, 3, 0.90).with_ttl(Duration::from_secs(60)))
+                .unwrap()
+                .with_clock(clock.clone());
+        let scope = CacheScope::new("docs");
 
         cache
-            .put("Q1".into(), vec![1.0, 0.0, 0.0], "Old A1".into())
+            .insert(
+                CacheInsert::new(scope.clone(), "Q1", vec![1.0, 0.0, 0.0], "A1")
+                    .with_tags(["doc:sys-01", "topic:os"]),
+            )
             .unwrap();
         cache
-            .put("Q2".into(), vec![0.0, 1.0, 0.0], "A2".into())
-            .unwrap();
-
-        // Order is Q2 (MRU) -> Q1 (LRU)
-        assert_eq!(cache.len(), 2);
-        assert_eq!(cache.iter_mru_to_lru()[0].query_text, "Q2");
-
-        // Overwrite Q1 via a nearby vector (cosine > 0.99 >= 0.92)
-        cache
-            .put(
-                "Q1 refreshed".into(),
-                vec![0.99, 0.05, 0.0],
-                "New A1".into(),
+            .insert(
+                CacheInsert::new(scope.clone(), "Q2", vec![0.0, 1.0, 0.0], "A2")
+                    .with_tags(["doc:db-01"]),
             )
             .unwrap();
 
-        // Count stays 2 (in-place overwrite) and Q1 refreshed is promoted to MRU
-        assert_eq!(cache.len(), 2);
-        let order: Vec<&str> = cache
-            .iter_mru_to_lru()
-            .iter()
-            .map(|e| e.query_text.as_str())
-            .collect();
-        assert_eq!(order, vec!["Q1 refreshed", "Q2"]);
-
-        let hit = cache
-            .get(&[1.0, 0.0, 0.0])
-            .unwrap()
-            .expect("Expected overwritten entry to hit");
-        assert_eq!(hit.matched_query, "Q1 refreshed");
-        assert_eq!(hit.completion, "New A1");
-    }
-
-    #[test]
-    fn test_cache_rejects_non_finite_vectors() {
-        let mut cache = SemanticCache::new(2, 3, 0.92).unwrap();
-        let bad_vecs = [
-            vec![f32::NAN, 1.0, 0.0],
-            vec![1.0, f32::INFINITY, 0.0],
-            vec![0.0, 1.0, f32::NEG_INFINITY],
-        ];
-
-        for bad in &bad_vecs {
-            assert_eq!(cache.get(bad), Err(VectorError::NonFiniteValue));
-            assert_eq!(
-                cache.put("bad".into(), bad.clone(), "nope".into()),
-                Err(VectorError::NonFiniteValue)
-            );
-            assert!(cache.is_empty());
-        }
-
-        cache
-            .put("ok".into(), vec![1.0, 0.0, 0.0], "answer".into())
-            .unwrap();
-        for bad in &bad_vecs {
-            assert_eq!(cache.get(bad), Err(VectorError::NonFiniteValue));
-            assert_eq!(
-                cache.put("bad2".into(), bad.clone(), "nope".into()),
-                Err(VectorError::NonFiniteValue)
-            );
-        }
+        assert_eq!(cache.invalidate_tag("doc:sys-01"), 1);
         assert_eq!(cache.len(), 1);
-        assert_eq!(cache.hit_rate(), 0.0);
+        assert!(cache
+            .lookup(&scope, "Q1?", &[0.99, 0.01, 0.0])
+            .unwrap()
+            .hit
+            .is_none());
+
+        clock.advance(Duration::from_secs(61));
+        let expired = cache.lookup(&scope, "Q2?", &[0.0, 0.99, 0.01]).unwrap();
+        assert!(expired.hit.is_none());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.stats().ttl_expirations, 1);
+    }
+
+    #[test]
+    fn test_zero_vector_lookup_does_not_pollute_stats() {
+        let mut cache = SemanticCache::new(CacheConfig::new(4, 3, 0.90)).unwrap();
+        assert_eq!(
+            cache.lookup(&CacheScope::default(), "zero", &[0.0, 0.0, 0.0]),
+            Err(CacheError::Vector(VectorError::ZeroMagnitudeVector))
+        );
+        assert_eq!(cache.stats().total_lookups, 0);
     }
 }

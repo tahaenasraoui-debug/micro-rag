@@ -1,6 +1,7 @@
+use crate::hnsw::{HnswConfig, HnswGraph};
 use crate::math::{
-    cosine_similarity, dot_product, l2_normalize, squared_euclidean_distance, validate_finite,
-    Metric, VectorError,
+    cosine_unit_unchecked, dot_product_unchecked, l2_normalize, squared_euclidean_unchecked,
+    validate_vector, Metric, VectorError,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -22,17 +23,80 @@ pub struct SearchResult {
     pub metadata: BTreeMap<String, String>,
 }
 
-/// Helper wrapper to turn `std::collections::BinaryHeap` (a max-heap) into a min-heap
-/// of top-K highest scores, so we can evict the *lowest* score in O(log K) time.
-#[derive(Debug, Clone)]
+/// Metadata predicate filter evaluated during vector retrieval.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SearchFilter {
+    #[default]
+    None,
+    Equals {
+        key: String,
+        value: String,
+    },
+    In {
+        key: String,
+        values: Vec<String>,
+    },
+    All(Vec<SearchFilter>),
+    Any(Vec<SearchFilter>),
+    Not(Box<SearchFilter>),
+}
+
+impl SearchFilter {
+    pub fn matches(&self, metadata: &BTreeMap<String, String>) -> bool {
+        match self {
+            SearchFilter::None => true,
+            SearchFilter::Equals { key, value } => metadata.get(key).is_some_and(|v| v == value),
+            SearchFilter::In { key, values } => {
+                metadata.get(key).is_some_and(|v| values.contains(v))
+            }
+            SearchFilter::All(filters) => filters.iter().all(|f| f.matches(metadata)),
+            SearchFilter::Any(filters) => filters.iter().any(|f| f.matches(metadata)),
+            SearchFilter::Not(inner) => !inner.matches(metadata),
+        }
+    }
+
+    /// Deterministic string key suitable for cache-scope isolation across different filters.
+    pub fn canonical_key(&self) -> String {
+        match self {
+            SearchFilter::None => "none".to_string(),
+            SearchFilter::Equals { key, value } => {
+                format!("eq({}:{}=>{}:{})", key.len(), key, value.len(), value)
+            }
+            SearchFilter::In { key, values } => {
+                let mut sorted = values.clone();
+                sorted.sort();
+                sorted.dedup();
+                let joined: Vec<String> = sorted
+                    .iter()
+                    .map(|v| format!("{}:{}", v.len(), v))
+                    .collect();
+                format!("in({}:{}[{}])", key.len(), key, joined.join(","))
+            }
+            SearchFilter::All(filters) => {
+                let mut parts: Vec<String> = filters.iter().map(|f| f.canonical_key()).collect();
+                parts.sort();
+                format!("all([{}])", parts.join(","))
+            }
+            SearchFilter::Any(filters) => {
+                let mut parts: Vec<String> = filters.iter().map(|f| f.canonical_key()).collect();
+                parts.sort();
+                format!("any([{}])", parts.join(","))
+            }
+            SearchFilter::Not(inner) => format!("not({})", inner.canonical_key()),
+        }
+    }
+}
+
+/// Min-heap wrapper on `score` so `BinaryHeap::pop()` evicts the lowest score in O(log K).
+#[derive(Debug, Clone, Copy)]
 struct ScoredItem {
     score: f32,
-    doc_idx: usize,
+    slot_idx: usize,
 }
 
 impl PartialEq for ScoredItem {
     fn eq(&self, other: &Self) -> bool {
-        self.score.to_bits() == other.score.to_bits() && self.doc_idx == other.doc_idx
+        self.score.to_bits() == other.score.to_bits() && self.slot_idx == other.slot_idx
     }
 }
 impl Eq for ScoredItem {}
@@ -45,40 +109,41 @@ impl PartialOrd for ScoredItem {
 
 impl Ord for ScoredItem {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Reversed ordering for Min-Heap behavior on `score`
         other
             .score
-            .partial_cmp(&self.score)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| other.doc_idx.cmp(&self.doc_idx))
+            .total_cmp(&self.score)
+            .then_with(|| other.slot_idx.cmp(&self.slot_idx))
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexType {
+    /// Exact contiguous SIMD-friendly flat scan.
     Flat,
-    KdTree,
+    /// Pure safe Rust HNSW approximate nearest-neighbor index with `&self` concurrent reads.
+    Hnsw(HnswConfig),
 }
 
-#[derive(Debug, Clone)]
-struct KdNode {
-    doc_idx: usize,
-    split_axis: usize,
-    split_val: f32,
-    /// Unit-normalized copy of the vector (used when Metric::Cosine is active on KD-Tree)
-    norm_vector: Vec<f32>,
-    left: Option<Box<KdNode>>,
-    right: Option<Box<KdNode>>,
+impl Default for IndexType {
+    fn default() -> Self {
+        IndexType::Hnsw(HnswConfig::default())
+    }
 }
 
+/// Contiguous high-dimensional vector store supporting Flat exact scan, HNSW ANN,
+/// tombstoned updates/deletes, metadata filtering, and concurrent `&self` reads.
 pub struct VectorIndex {
     dim: usize,
     metric: Metric,
     index_type: IndexType,
-    documents: Vec<DocumentRecord>,
-    id_to_idx: HashMap<String, usize>,
-    kd_root: Option<Box<KdNode>>,
-    dirty_tree: bool,
+    slots: Vec<Option<DocumentRecord>>,
+    raw_slab: Vec<f32>,
+    /// Pre-normalized unit slab when `Metric::Cosine` is active; empty otherwise.
+    norm_slab: Vec<f32>,
+    id_to_slot: HashMap<String, usize>,
+    live_count: usize,
+    tombstone_count: usize,
+    hnsw: Option<HnswGraph>,
 }
 
 impl VectorIndex {
@@ -86,23 +151,34 @@ impl VectorIndex {
         if dim == 0 {
             return Err(VectorError::EmptyVector);
         }
+        let hnsw = match index_type {
+            IndexType::Flat => None,
+            IndexType::Hnsw(cfg) => Some(HnswGraph::new(dim, metric, cfg)?),
+        };
         Ok(Self {
             dim,
             metric,
             index_type,
-            documents: Vec::new(),
-            id_to_idx: HashMap::new(),
-            kd_root: None,
-            dirty_tree: false,
+            slots: Vec::new(),
+            raw_slab: Vec::new(),
+            norm_slab: Vec::new(),
+            id_to_slot: HashMap::new(),
+            live_count: 0,
+            tombstone_count: 0,
+            hnsw,
         })
     }
 
     pub fn len(&self) -> usize {
-        self.documents.len()
+        self.live_count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.documents.is_empty()
+        self.live_count == 0
+    }
+
+    pub fn tombstone_count(&self) -> usize {
+        self.tombstone_count
     }
 
     pub fn dimension(&self) -> usize {
@@ -113,252 +189,321 @@ impl VectorIndex {
         self.metric
     }
 
-    pub fn documents(&self) -> &[DocumentRecord] {
-        &self.documents
+    pub fn index_type(&self) -> IndexType {
+        self.index_type
     }
 
-    /// Inserts or updates a document in the vector store.
-    pub fn upsert(&mut self, record: DocumentRecord) -> Result<(), VectorError> {
-        if record.vector.len() != self.dim {
-            return Err(VectorError::DimensionMismatch {
-                expected: self.dim,
-                actual: record.vector.len(),
-            });
-        }
-        validate_finite(&record.vector)?;
+    pub fn get(&self, id: &str) -> Option<&DocumentRecord> {
+        let &slot = self.id_to_slot.get(id)?;
+        self.slots[slot].as_ref()
+    }
+
+    pub fn documents(&self) -> impl Iterator<Item = &DocumentRecord> {
+        self.slots.iter().filter_map(|s| s.as_ref())
+    }
+
+    pub fn memory_bytes_estimate(&self) -> usize {
+        let slots_vec = self.slots.capacity() * std::mem::size_of::<Option<DocumentRecord>>();
+        let docs_heap: usize = self
+            .slots
+            .iter()
+            .filter_map(|s| s.as_ref())
+            .map(|d| {
+                d.id.capacity()
+                    + d.text.capacity()
+                    + d.vector.capacity() * std::mem::size_of::<f32>()
+                    + d.metadata
+                        .iter()
+                        .map(|(k, v)| k.capacity() + v.capacity() + 48)
+                        .sum::<usize>()
+            })
+            .sum();
+        let slabs =
+            (self.raw_slab.capacity() + self.norm_slab.capacity()) * std::mem::size_of::<f32>();
+        let hnsw_bytes = self
+            .hnsw
+            .as_ref()
+            .map_or(0, HnswGraph::memory_bytes_estimate);
+        slots_vec + docs_heap + slabs + hnsw_bytes
+    }
+
+    #[inline]
+    fn active_slab(&self) -> &[f32] {
         if self.metric == Metric::Cosine {
-            let norm_sq: f32 = record.vector.iter().map(|x| x * x).sum();
-            if norm_sq <= f32::EPSILON {
-                return Err(VectorError::ZeroMagnitudeVector);
-            }
-        }
-
-        if let Some(&existing_idx) = self.id_to_idx.get(&record.id) {
-            self.documents[existing_idx] = record;
+            &self.norm_slab
         } else {
-            let idx = self.documents.len();
-            self.id_to_idx.insert(record.id.clone(), idx);
-            self.documents.push(record);
+            &self.raw_slab
         }
-
-        if self.index_type == IndexType::KdTree {
-            self.dirty_tree = true;
-        }
-        Ok(())
     }
 
-    /// Explicitly rebuilds the spatial partitioning tree if `IndexType::KdTree` is selected.
-    pub fn rebuild_index(&mut self) -> Result<(), VectorError> {
-        if self.index_type != IndexType::KdTree {
-            return Ok(());
-        }
+    #[inline]
+    fn slab_slice<'a>(&self, slab: &'a [f32], slot: usize) -> &'a [f32] {
+        let start = slot * self.dim;
+        &slab[start..start + self.dim]
+    }
 
-        let mut entries: Vec<(usize, Vec<f32>)> = Vec::with_capacity(self.documents.len());
-        for (idx, doc) in self.documents.iter().enumerate() {
-            let mut vec_repr = doc.vector.clone();
-            // For Cosine similarity, unit-normalizing vectors maps monotonic Cosine ranking
-            // directly onto Euclidean distance in R^d: ||u - v||^2 = 2 - 2 * cos(u, v).
-            if self.metric == Metric::Cosine {
-                l2_normalize(&mut vec_repr)?;
+    fn compute_norm_copy(&self, raw: &[f32]) -> Result<Option<Vec<f32>>, VectorError> {
+        if self.metric != Metric::Cosine {
+            return Ok(None);
+        }
+        let mut norm = raw.to_vec();
+        l2_normalize(&mut norm)?;
+        Ok(Some(norm))
+    }
+
+    /// Inserts or updates a document. Returns `Ok(true)` if an existing record was replaced,
+    /// `Ok(false)` if inserted as new.
+    pub fn upsert(&mut self, record: DocumentRecord) -> Result<bool, VectorError> {
+        validate_vector(&record.vector, self.dim, self.metric == Metric::Cosine)?;
+        let maybe_norm = self.compute_norm_copy(&record.vector)?;
+
+        let existing_slot = self.id_to_slot.get(&record.id).copied();
+        if let Some(old_slot) = existing_slot {
+            match self.index_type {
+                IndexType::Flat => {
+                    let start = old_slot * self.dim;
+                    self.raw_slab[start..start + self.dim].copy_from_slice(&record.vector);
+                    if let Some(norm) = maybe_norm {
+                        self.norm_slab[start..start + self.dim].copy_from_slice(&norm);
+                    }
+                    self.slots[old_slot] = Some(record);
+                    return Ok(true);
+                }
+                IndexType::Hnsw(_) => {
+                    // Tombstone old HNSW slot so existing graph links remain intact without cycles.
+                    self.slots[old_slot] = None;
+                    self.tombstone_count += 1;
+                    self.live_count -= 1;
+                }
             }
-            entries.push((idx, vec_repr));
         }
 
-        self.kd_root = Self::build_kdtree(&mut entries, 0, self.dim);
-        self.dirty_tree = false;
-        Ok(())
+        let new_slot = self.slots.len();
+        self.id_to_slot.insert(record.id.clone(), new_slot);
+        self.raw_slab.extend_from_slice(&record.vector);
+        if let Some(norm) = maybe_norm {
+            self.norm_slab.extend_from_slice(&norm);
+        }
+        self.slots.push(Some(record));
+        self.live_count += 1;
+
+        if let Some(ref mut hnsw) = self.hnsw {
+            let slab = if self.metric == Metric::Cosine {
+                &self.norm_slab
+            } else {
+                &self.raw_slab
+            };
+            hnsw.insert(new_slot, slab);
+        }
+
+        Ok(existing_slot.is_some())
     }
 
-    fn build_kdtree(
-        entries: &mut [(usize, Vec<f32>)],
-        depth: usize,
-        dim: usize,
-    ) -> Option<Box<KdNode>> {
-        if entries.is_empty() {
-            return None;
+    /// Validates all records upfront, then upserts the batch. Returns number of records processed.
+    pub fn upsert_batch(&mut self, records: Vec<DocumentRecord>) -> Result<usize, VectorError> {
+        let require_nonzero = self.metric == Metric::Cosine;
+        for record in &records {
+            validate_vector(&record.vector, self.dim, require_nonzero)?;
         }
-
-        let axis = depth % dim;
-        let mid = entries.len() / 2;
-
-        // Partition around the median along `axis` in O(N) average time
-        entries.select_nth_unstable_by(mid, |a, b| {
-            a.1[axis].partial_cmp(&b.1[axis]).unwrap_or(Ordering::Equal)
-        });
-
-        let (doc_idx, norm_vector) = entries[mid].clone();
-        let split_val = norm_vector[axis];
-
-        let left = Self::build_kdtree(&mut entries[..mid], depth + 1, dim);
-        let right = Self::build_kdtree(&mut entries[mid + 1..], depth + 1, dim);
-
-        Some(Box::new(KdNode {
-            doc_idx,
-            split_axis: axis,
-            split_val,
-            norm_vector,
-            left,
-            right,
-        }))
+        let count = records.len();
+        for record in records {
+            self.upsert(record)?;
+        }
+        Ok(count)
     }
 
-    /// Searches the index for the top `k` most similar records.
-    pub fn search(&mut self, query: &[f32], k: usize) -> Result<Vec<SearchResult>, VectorError> {
-        if query.len() != self.dim {
-            return Err(VectorError::DimensionMismatch {
-                expected: self.dim,
-                actual: query.len(),
-            });
+    /// Tombstones a document by ID. Returns `true` if the document existed.
+    pub fn delete(&mut self, id: &str) -> bool {
+        let Some(slot) = self.id_to_slot.remove(id) else {
+            return false;
+        };
+        if self.slots[slot].take().is_some() {
+            self.live_count -= 1;
+            self.tombstone_count += 1;
+            true
+        } else {
+            false
         }
-        validate_finite(query)?;
-        if k == 0 || self.documents.is_empty() {
+    }
+
+    /// Drops tombstones, repacks contiguous slabs, and rebuilds HNSW if enabled.
+    pub fn compact(&mut self) {
+        if self.tombstone_count == 0 {
+            return;
+        }
+        let live_docs: Vec<DocumentRecord> =
+            self.slots.iter_mut().filter_map(|s| s.take()).collect();
+        self.slots.clear();
+        self.raw_slab.clear();
+        self.norm_slab.clear();
+        self.id_to_slot.clear();
+        self.live_count = 0;
+        self.tombstone_count = 0;
+        self.hnsw = match self.index_type {
+            IndexType::Flat => None,
+            IndexType::Hnsw(cfg) => Some(
+                HnswGraph::new(self.dim, self.metric, cfg)
+                    .expect("validated HnswConfig on VectorIndex construction"),
+            ),
+        };
+        for doc in live_docs {
+            let _ = self.upsert(doc);
+        }
+    }
+
+    /// Concurrent-safe (`&self`) search for the top `k` most similar live records.
+    pub fn search(&self, query: &[f32], k: usize) -> Result<Vec<SearchResult>, VectorError> {
+        self.search_with_predicate(query, k, |_| true)
+    }
+
+    /// Concurrent-safe (`&self`) filtered search matching `SearchFilter`.
+    pub fn search_filtered(
+        &self,
+        query: &[f32],
+        k: usize,
+        filter: &SearchFilter,
+    ) -> Result<Vec<SearchResult>, VectorError> {
+        if matches!(filter, SearchFilter::None) {
+            return self.search(query, k);
+        }
+        self.search_with_predicate(query, k, |doc| filter.matches(&doc.metadata))
+    }
+
+    /// Concurrent-safe (`&self`) search using an arbitrary predicate over `DocumentRecord`.
+    pub fn search_with_predicate<F>(
+        &self,
+        query: &[f32],
+        k: usize,
+        predicate: F,
+    ) -> Result<Vec<SearchResult>, VectorError>
+    where
+        F: Fn(&DocumentRecord) -> bool,
+    {
+        validate_vector(query, self.dim, self.metric == Metric::Cosine)?;
+        if k == 0 || self.live_count == 0 {
             return Ok(Vec::new());
         }
 
-        // Validate zero magnitude early if using Cosine
-        if self.metric == Metric::Cosine {
-            let norm_sq: f32 = query.iter().map(|x| x * x).sum();
-            if norm_sq <= f32::EPSILON {
-                return Err(VectorError::ZeroMagnitudeVector);
-            }
-        }
-
-        match self.index_type {
-            IndexType::Flat => self.search_flat(query, k),
-            IndexType::KdTree => {
-                // DotProduct is not a metric space (violates triangle inequality), so fallback to Flat
-                if self.metric == Metric::DotProduct {
-                    return self.search_flat(query, k);
-                }
-                if self.dirty_tree {
-                    self.rebuild_index()?;
-                }
-                self.search_kdtree(query, k)
-            }
-        }
+        let query_norm_buf: Vec<f32>;
+        let query_repr: &[f32] = if self.metric == Metric::Cosine {
+            query_norm_buf = query.to_vec();
+            let mut normalized = query_norm_buf;
+            l2_normalize(&mut normalized)?;
+            return Ok(self.search_with_normalized(normalized, k, &predicate));
+        } else {
+            query
+        };
+        Ok(self.search_prepared(query_repr, k, &predicate))
     }
 
-    fn search_flat(&self, query: &[f32], k: usize) -> Result<Vec<SearchResult>, VectorError> {
+    fn search_with_normalized<F>(
+        &self,
+        normalized: Vec<f32>,
+        k: usize,
+        predicate: &F,
+    ) -> Vec<SearchResult>
+    where
+        F: Fn(&DocumentRecord) -> bool,
+    {
+        self.search_prepared(&normalized, k, predicate)
+    }
+
+    fn search_prepared<F>(&self, query_repr: &[f32], k: usize, predicate: &F) -> Vec<SearchResult>
+    where
+        F: Fn(&DocumentRecord) -> bool,
+    {
+        if let Some(ref hnsw) = self.hnsw {
+            let slab = self.active_slab();
+            let raw = hnsw.search(slab, query_repr, k, None, |slot| {
+                self.slots[slot].as_ref().is_some_and(predicate)
+            });
+
+            if raw.len() >= k || raw.len() == self.live_count {
+                return self.materialize_hnsw_results(&raw, query_repr);
+            }
+            // Selective filter fallback: scan live matching slots so results aren't silently truncated.
+            return self.search_flat_inner(query_repr, k, predicate);
+        }
+
+        self.search_flat_inner(query_repr, k, predicate)
+    }
+
+    fn materialize_hnsw_results(
+        &self,
+        hits: &[(usize, f32)],
+        query_repr: &[f32],
+    ) -> Vec<SearchResult> {
+        let slab = self.active_slab();
+        let mut results: Vec<SearchResult> = Vec::with_capacity(hits.len());
+        for &(slot, _) in hits {
+            let Some(doc) = self.slots[slot].as_ref() else {
+                continue;
+            };
+            let slot_vec = self.slab_slice(slab, slot);
+            let score = match self.metric {
+                Metric::Cosine => cosine_unit_unchecked(query_repr, slot_vec),
+                Metric::DotProduct => dot_product_unchecked(query_repr, slot_vec),
+                Metric::Euclidean => -squared_euclidean_unchecked(query_repr, slot_vec).sqrt(),
+            };
+            results.push(SearchResult {
+                id: doc.id.clone(),
+                score,
+                text: doc.text.clone(),
+                metadata: doc.metadata.clone(),
+            });
+        }
+        results.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        results
+    }
+
+    fn search_flat_inner<F>(&self, query_repr: &[f32], k: usize, predicate: &F) -> Vec<SearchResult>
+    where
+        F: Fn(&DocumentRecord) -> bool,
+    {
+        let slab = self.active_slab();
         let mut heap: BinaryHeap<ScoredItem> = BinaryHeap::with_capacity(k + 1);
 
-        for (idx, doc) in self.documents.iter().enumerate() {
-            let score = match self.metric {
-                Metric::Cosine => cosine_similarity(query, &doc.vector)?,
-                Metric::DotProduct => dot_product(query, &doc.vector)?,
-                Metric::Euclidean => -squared_euclidean_distance(query, &doc.vector)?.sqrt(),
+        for (slot, maybe_doc) in self.slots.iter().enumerate() {
+            let Some(doc) = maybe_doc.as_ref() else {
+                continue;
             };
-
+            if !predicate(doc) {
+                continue;
+            }
+            let slot_vec = self.slab_slice(slab, slot);
+            let score = match self.metric {
+                Metric::Cosine => cosine_unit_unchecked(query_repr, slot_vec),
+                Metric::DotProduct => dot_product_unchecked(query_repr, slot_vec),
+                Metric::Euclidean => -squared_euclidean_unchecked(query_repr, slot_vec),
+            };
             heap.push(ScoredItem {
                 score,
-                doc_idx: idx,
+                slot_idx: slot,
             });
             if heap.len() > k {
                 heap.pop();
             }
         }
 
-        Ok(self.drain_heap_to_results(heap))
-    }
-
-    fn search_kdtree(&self, query: &[f32], k: usize) -> Result<Vec<SearchResult>, VectorError> {
-        let mut search_target = query.to_vec();
-        if self.metric == Metric::Cosine {
-            l2_normalize(&mut search_target)?;
-        }
-
-        // Max-heap of squared Euclidean distances (stored as negative in `ScoredItem` so the
-        // largest squared distance sits at `.peek()` and gets evicted first).
-        let mut heap: BinaryHeap<ScoredItem> = BinaryHeap::with_capacity(k + 1);
-
-        if let Some(ref root) = self.kd_root {
-            Self::kdtree_knn_recursive(root, &search_target, k, &mut heap)?;
-        }
-
-        // Convert internal KD-Tree scores back to user-facing metric scores
         let mut results: Vec<SearchResult> = Vec::with_capacity(heap.len());
         while let Some(item) = heap.pop() {
-            let doc = &self.documents[item.doc_idx];
-            let exact_score = self.metric.score(query, &doc.vector)?;
+            let doc = self.slots[item.slot_idx]
+                .as_ref()
+                .expect("live slot pushed to heap");
+            let score = if self.metric == Metric::Euclidean {
+                -(-item.score).max(0.0).sqrt()
+            } else {
+                item.score
+            };
             results.push(SearchResult {
                 id: doc.id.clone(),
-                score: exact_score,
+                score,
                 text: doc.text.clone(),
                 metadata: doc.metadata.clone(),
             });
         }
-
-        results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
-        Ok(results)
-    }
-
-    fn kdtree_knn_recursive(
-        node: &KdNode,
-        target: &[f32],
-        k: usize,
-        heap: &mut BinaryHeap<ScoredItem>,
-    ) -> Result<(), VectorError> {
-        let dist_sq = squared_euclidean_distance(target, &node.norm_vector)?;
-        let neg_dist_sq = -dist_sq;
-
-        if heap.len() < k {
-            heap.push(ScoredItem {
-                score: neg_dist_sq,
-                doc_idx: node.doc_idx,
-            });
-        } else if let Some(worst) = heap.peek() {
-            if neg_dist_sq > worst.score {
-                heap.pop();
-                heap.push(ScoredItem {
-                    score: neg_dist_sq,
-                    doc_idx: node.doc_idx,
-                });
-            }
-        }
-
-        let diff = target[node.split_axis] - node.split_val;
-        let (near, far) = if diff <= 0.0 {
-            (&node.left, &node.right)
-        } else {
-            (&node.right, &node.left)
-        };
-
-        if let Some(ref near_child) = near {
-            Self::kdtree_knn_recursive(near_child, target, k, heap)?;
-        }
-
-        // Prune far branch only if the splitting hyperplane is further than our current k-th best radius
-        let plane_dist_sq = diff * diff;
-        let should_search_far = if heap.len() < k {
-            true
-        } else if let Some(worst) = heap.peek() {
-            let worst_dist_sq = -worst.score;
-            plane_dist_sq <= worst_dist_sq
-        } else {
-            true
-        };
-
-        if should_search_far {
-            if let Some(ref far_child) = far {
-                Self::kdtree_knn_recursive(far_child, target, k, heap)?;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn drain_heap_to_results(&self, mut heap: BinaryHeap<ScoredItem>) -> Vec<SearchResult> {
-        let mut out = Vec::with_capacity(heap.len());
-        while let Some(item) = heap.pop() {
-            let doc = &self.documents[item.doc_idx];
-            out.push(SearchResult {
-                id: doc.id.clone(),
-                score: item.score,
-                text: doc.text.clone(),
-                metadata: doc.metadata.clone(),
-            });
-        }
-        out.reverse();
-        out
+        results.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        results
     }
 }
 
@@ -389,143 +534,110 @@ mod tests {
             DocumentRecord {
                 id: "doc_math".into(),
                 vector: vec![0.1, 0.9, 0.1, 0.0],
-                text: "Theoreme des accroissements finis and analysis".into(),
+                text: "Mean value theorem and analysis".into(),
                 metadata: BTreeMap::from([("topic".into(), "math".into())]),
             },
         ]
     }
 
     #[test]
-    fn test_flat_vs_kdtree_equivalence_cosine() {
-        let mut flat_idx = VectorIndex::new(4, Metric::Cosine, IndexType::Flat).unwrap();
-        let mut kd_idx = VectorIndex::new(4, Metric::Cosine, IndexType::KdTree).unwrap();
+    fn test_flat_vs_hnsw_equivalence_all_metrics() {
+        for metric in [Metric::Cosine, Metric::Euclidean, Metric::DotProduct] {
+            let mut flat = VectorIndex::new(4, metric, IndexType::Flat).unwrap();
+            let mut hnsw =
+                VectorIndex::new(4, metric, IndexType::Hnsw(HnswConfig::default())).unwrap();
 
-        for doc in sample_docs() {
-            flat_idx.upsert(doc.clone()).unwrap();
-            kd_idx.upsert(doc).unwrap();
-        }
+            for doc in sample_docs() {
+                flat.upsert(doc.clone()).unwrap();
+                hnsw.upsert(doc).unwrap();
+            }
 
-        let query = vec![0.85, 0.15, 0.05, 0.0];
-        let flat_res = flat_idx.search(&query, 3).unwrap();
-        let kd_res = kd_idx.search(&query, 3).unwrap();
+            let query = vec![0.85, 0.15, 0.05, 0.0];
+            let flat_res = flat.search(&query, 3).unwrap();
+            let hnsw_res = hnsw.search(&query, 3).unwrap();
 
-        assert_eq!(flat_res.len(), 3);
-        assert_eq!(kd_res.len(), 3);
-        for (f, k) in flat_res.iter().zip(kd_res.iter()) {
-            assert_eq!(f.id, k.id);
-            assert!((f.score - k.score).abs() < 1e-5);
-        }
-        assert_eq!(flat_res[0].id, "doc_rust");
-        assert_eq!(flat_res[1].id, "doc_linux");
-    }
-
-    #[test]
-    fn test_flat_vs_kdtree_equivalence_euclidean() {
-        let mut flat_idx = VectorIndex::new(4, Metric::Euclidean, IndexType::Flat).unwrap();
-        let mut kd_idx = VectorIndex::new(4, Metric::Euclidean, IndexType::KdTree).unwrap();
-
-        for doc in sample_docs() {
-            flat_idx.upsert(doc.clone()).unwrap();
-            kd_idx.upsert(doc).unwrap();
-        }
-
-        let query = vec![0.0, 0.1, 0.85, 0.2];
-        let flat_res = flat_idx.search(&query, 2).unwrap();
-        let kd_res = kd_idx.search(&query, 2).unwrap();
-
-        assert_eq!(flat_res[0].id, "doc_cooking");
-        assert_eq!(kd_res[0].id, "doc_cooking");
-        assert_eq!(flat_res[1].id, kd_res[1].id);
-    }
-
-    #[test]
-    fn test_dot_product_search_flat_and_kdtree() {
-        let docs = vec![
-            DocumentRecord {
-                id: "aligned_small".into(),
-                vector: vec![1.0, 0.0, 0.0],
-                text: "unit along x".into(),
-                metadata: BTreeMap::new(),
-            },
-            DocumentRecord {
-                id: "angled_large".into(),
-                vector: vec![3.0, 4.0, 0.0],
-                text: "large magnitude".into(),
-                metadata: BTreeMap::new(),
-            },
-            DocumentRecord {
-                id: "opposite".into(),
-                vector: vec![-5.0, 0.0, 0.0],
-                text: "negative dot product".into(),
-                metadata: BTreeMap::new(),
-            },
-        ];
-
-        let mut flat_idx = VectorIndex::new(3, Metric::DotProduct, IndexType::Flat).unwrap();
-        let mut kd_idx = VectorIndex::new(3, Metric::DotProduct, IndexType::KdTree).unwrap();
-
-        for doc in docs {
-            flat_idx.upsert(doc.clone()).unwrap();
-            kd_idx.upsert(doc).unwrap();
-        }
-
-        // Query [2.0, 0.0, 0.0]:
-        // - angled_large  -> 6.0 (wins dot product despite lower cosine)
-        // - aligned_small -> 2.0
-        // - opposite      -> -10.0
-        let query = vec![2.0, 0.0, 0.0];
-        let flat_res = flat_idx.search(&query, 3).unwrap();
-        let kd_res = kd_idx.search(&query, 3).unwrap();
-
-        assert_eq!(flat_res.len(), 3);
-        assert_eq!(flat_res, kd_res);
-        assert_eq!(flat_res[0].id, "angled_large");
-        assert!((flat_res[0].score - 6.0).abs() < 1e-6);
-        assert_eq!(flat_res[1].id, "aligned_small");
-        assert!((flat_res[1].score - 2.0).abs() < 1e-6);
-        assert_eq!(flat_res[2].id, "opposite");
-        assert!((flat_res[2].score - (-10.0)).abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_upsert_and_search_reject_non_finite_vectors() {
-        let invalid_vectors = [
-            vec![f32::NAN, 1.0, 0.0],
-            vec![1.0, f32::INFINITY, 0.0],
-            vec![0.0, 1.0, f32::NEG_INFINITY],
-        ];
-
-        for metric in [Metric::Cosine, Metric::DotProduct, Metric::Euclidean] {
-            for index_type in [IndexType::Flat, IndexType::KdTree] {
-                let mut idx = VectorIndex::new(3, metric, index_type).unwrap();
-
-                for bad_vec in &invalid_vectors {
-                    // Reject non-finite queries even on empty index and k == 0
-                    assert_eq!(idx.search(bad_vec, 1), Err(VectorError::NonFiniteValue));
-                    assert_eq!(idx.search(bad_vec, 0), Err(VectorError::NonFiniteValue));
-
-                    let err = idx.upsert(DocumentRecord {
-                        id: "bad".into(),
-                        vector: bad_vec.clone(),
-                        text: "invalid".into(),
-                        metadata: BTreeMap::new(),
-                    });
-                    assert_eq!(err, Err(VectorError::NonFiniteValue));
-                    assert!(idx.is_empty());
-                }
-
-                idx.upsert(DocumentRecord {
-                    id: "good".into(),
-                    vector: vec![1.0, 0.0, 0.0],
-                    text: "valid".into(),
-                    metadata: BTreeMap::new(),
-                })
-                .unwrap();
-
-                for bad_vec in &invalid_vectors {
-                    assert_eq!(idx.search(bad_vec, 1), Err(VectorError::NonFiniteValue));
-                }
+            assert_eq!(flat_res.len(), 3);
+            assert_eq!(hnsw_res.len(), 3);
+            for (f, h) in flat_res.iter().zip(hnsw_res.iter()) {
+                assert_eq!(f.id, h.id);
+                assert!((f.score - h.score).abs() < 1e-5);
             }
         }
+    }
+
+    #[test]
+    fn test_upsert_delete_compact_and_filters() {
+        let mut idx =
+            VectorIndex::new(4, Metric::Cosine, IndexType::Hnsw(HnswConfig::default())).unwrap();
+        idx.upsert_batch(sample_docs()).unwrap();
+        assert_eq!(idx.len(), 4);
+
+        // Update existing ID -> tombstone old slot
+        assert!(idx
+            .upsert(DocumentRecord {
+                id: "doc_rust".into(),
+                vector: vec![0.0, 0.0, 0.1, 0.99],
+                text: "Updated rust doc".into(),
+                metadata: BTreeMap::from([("lang".into(), "rust".into())]),
+            })
+            .unwrap());
+        assert_eq!(idx.len(), 4);
+        assert_eq!(idx.tombstone_count(), 1);
+        assert_eq!(idx.get("doc_rust").unwrap().text, "Updated rust doc");
+
+        // Delete removes from results
+        assert!(idx.delete("doc_cooking"));
+        assert!(!idx.delete("missing"));
+        assert_eq!(idx.len(), 3);
+        assert_eq!(idx.tombstone_count(), 2);
+
+        // Filtered search works across tombstones & selective filters
+        let filter = SearchFilter::Equals {
+            key: "lang".into(),
+            value: "rust".into(),
+        };
+        let filtered = idx
+            .search_filtered(&[0.9, 0.1, 0.0, 0.0], 5, &filter)
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "doc_rust");
+
+        idx.compact();
+        assert_eq!(idx.len(), 3);
+        assert_eq!(idx.tombstone_count(), 0);
+        let after_compact = idx
+            .search_filtered(&[0.9, 0.1, 0.0, 0.0], 5, &filter)
+            .unwrap();
+        assert_eq!(after_compact.len(), 1);
+        assert_eq!(after_compact[0].id, "doc_rust");
+    }
+
+    #[test]
+    fn test_rejects_invalid_config_and_non_finite() {
+        let bad_cfg = HnswConfig {
+            m: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            VectorIndex::new(4, Metric::Cosine, IndexType::Hnsw(bad_cfg)).err(),
+            Some(VectorError::InvalidConfig(
+                "HNSW m must be between 2 and 256"
+            ))
+        );
+
+        let mut idx = VectorIndex::new(3, Metric::Cosine, IndexType::Flat).unwrap();
+        assert_eq!(
+            idx.search(&[f32::NAN, 1.0, 0.0], 1),
+            Err(VectorError::NonFiniteValue)
+        );
+        assert_eq!(
+            idx.upsert(DocumentRecord {
+                id: "inf".into(),
+                vector: vec![1.0, f32::INFINITY, 0.0],
+                text: "bad".into(),
+                metadata: BTreeMap::new(),
+            }),
+            Err(VectorError::NonFiniteValue)
+        );
     }
 }

@@ -12,8 +12,12 @@ env:
 
 jobs:
   test-and-lint:
-    name: Rust Test, Clippy & Format
-    runs-on: ubuntu-latest
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -27,18 +31,27 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check Code Formatting
+        if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
+
+      - name: Check Core Library Without CLI Features
+        run: cargo check --no-default-features
 
       - name: Run Clippy Lints
         run: cargo clippy --all-targets --all-features -- -D warnings
 
-      - name: Execute Unit and Integration Tests
+      - name: Execute Unit, Property, and Integration Tests
         run: cargo test --all-targets --all-features --verbose
 
-      - name: Smoke Test CLI Demo & Benchmark
+      - name: Compile Criterion Benchmarks
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo bench --no-run
+
+      - name: Smoke Test CLI Demo, Eval & Benchmark
         run: |
           cargo run --release -- demo
-          cargo run --release -- bench --num-vectors 1000 --dim 16 --top-k 5
+          cargo run --release -- eval
+          cargo run --release -- bench --num-vectors 1000 --dim 128 --top-k 5 --queries 25
 
   studio:
     name: Studio Typecheck & Build

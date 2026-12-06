@@ -4,216 +4,300 @@
 [![Rust Edition](https://img.shields.io/badge/rust-2021-orange.svg)](https://doc.rust-lang.org/edition-guide/rust-2021/index.html)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-In-memory vector index, semantic query cache, and write-ahead log for local RAG pipelines.
+Pure safe Rust (`#![forbid(unsafe_code)]`) layered **semantic caching engine** and **embedded high-dimensional vector index** with a crash-safe Binary WAL (`MRAGWAL2`).
 
-Pure safe Rust (`#![forbid(unsafe_code)]`). No vector-database client and no vector-database server. You compute the embedding. On a cache miss the "answer" is a formatted top hit, not a language-model completion.
+Zero external vector-database servers. Minimal core dependencies (`serde` and `thiserror` with `--no-default-features`; `clap` and `serde_json` gated behind the optional `cli` feature).
 
-<p align="center">
-  <img src="docs/assets/demo.gif" alt="micro-rag Studio walkthrough showing semantic cache hit/miss, KD-tree benchmark, and CRC32 WAL verification" width="720" />
-</p>
+---
 
-<details>
-<summary>Studio Desktop &amp; Mobile Captures</summary>
+## Why `micro-rag`?
 
-| Desktop (`1440x900`) | Mobile (`390x844`) |
-| --- | --- |
-| <img src="docs/assets/desktop.png" alt="micro-rag Studio desktop view" width="520" /> | <img src="docs/assets/mobile.png" alt="micro-rag Studio mobile view" width="240" /> |
+Most semantic caches treat caching as `cosine(q, cached) >= 0.92` inside one flat global list. In production that fails silently:
 
-</details>
+- **Negation & antonym flips** (`"cancel subscription"` vs `"do not cancel subscription"`, `"enable TLS"` vs `"disable TLS"`) score `> 0.93` cosine and return opposite answers.
+- **Entity & ID swaps** (`"order #1234"` vs `"order #5678"`, `"HTTP 404"` vs `"HTTP 502"`) score `> 0.96` cosine and leak or corrupt responses.
+- **Cross-tenant / model collisions** happen when tenant IDs, system prompt hashes, `top_k`, or retrieval filters share one vector table.
+- **Stale answers outlive updated documents** when document mutations do not invalidate dependent cache entries.
+- **High-dimensional slowdowns & crashes** happen when naive spatial trees (like KD-trees) collapse at 384d–1536d or JSON WALs lose tail frames without recovery.
 
-## What you get
+`micro-rag` fixes these directly in an embeddable pure-Rust library:
 
-- **Flat index.** Exact scan. Top-k kept in a heap of size k.
-- **KD-tree.** Median split on axis `depth % dim`. Cosine search stores a unit-length copy in the tree (your `DocumentRecord::vector` is not rewritten) and prunes with squared Euclidean distance, which matches cosine order on the unit sphere: `‖u − v‖² = 2 − 2 cos(u, v)`. The score you get back is cosine. Dot-product search ignores the tree and scans. Upsert marks the tree dirty; the next search rebuilds it.
-- **Semantic cache.** Arena list. Lookup walks every live entry with **cosine**, even if the index metric is Euclidean or dot product. Best score `>= threshold` wins. A tie keeps the newer entry. `put` overwrites an entry already within the threshold instead of inserting a second one.
-- **WAL.** One JSON line per upsert, IEEE CRC32 over the operation bytes. Replay applies frames in order. Two upserts of the same id leave one document (the later text) and the returned count is the number of frames, not the number of ids.
+| Layer | Responsibility | Key Mechanism |
+| --- | --- | --- |
+| **L1 Exact Cache** | Skip embedding inference on repeats | `O(1)` normalized whitespace/case key lookup (`lookup_exact`) |
+| **L2 Scoped Vector Store** | High-recall paraphrase retrieval | Per-`CacheScope` contiguous `f32` slab + auto-promoted HNSW (`2,048` entries/scope) |
+| **L3 Safety Guard** | Block false-positive semantic hits | Pluggable `CacheGuard` + built-in `HeuristicSafetyGuard` (negations, antonyms, numeric/ID tokens, quoted literals) |
+| **Freshness & Isolation** | Prevent stale or cross-tenant leaks | `CacheScope` partitioning, `Clock` TTL, `"doc:<id>"` tag invalidation, `SearchFilter` scope binding |
+| **Binary WAL v2 (`MRAGWAL2`)** | Crash-safe persistence | Table-driven CRC32 over raw payload bytes, `SyncPolicy`, `TruncateTornTail`, `.lock` guard, Windows-safe compaction |
 
-## What you do not get
+---
 
-- An embedding model or an LLM.
-- An HTTP server.
-- Delete. Upsert by id replaces the record. There is no tombstone.
-- Cache invalidation when a document changes. A cached completion can outlive the text it was built from.
-- `File::sync_all`. Append flushes a `BufWriter`. Compact renames a temp file and does not fsync the file or the directory. A power loss can drop the tail.
-- A torn-tail repair. A bad last line fails replay (`Serialization` if the JSON is cut, `ChecksumMismatch` if the CRC does not match). The file is not truncated. `MicroRagEngine::new` returns that error and drops the partial index. A direct `replay_into` caller still has the earlier frames applied.
+## Competitive Positioning
 
-`SemanticCache::new` panics if `capacity == 0` or if the threshold is outside `0.0..=1.0`.
+| Tool / Crate | What it covers | What `micro-rag` owns instead |
+| --- | --- | --- |
+| `moka` / `http-cache` | Exact-key in-memory / HTTP caching | Paraphrase matching (`L1 -> L2 -> L3`) with semantic safety guards |
+| `lcp` | Local LLM caching proxy (exact prompt hash) | Embeddable Rust library with scoped cosine matching, TTL, and tag invalidation |
+| `fastembed` | Local ONNX embedding generation | Downstream semantic cache + filtered vector index + WAL (bring any embedder: `fastembed`, OpenAI, Ollama) |
+| `qdrant` / `lancedb` | Full vector databases / client-server stacks | Zero-server, minimal-dependency (`serde` + `thiserror`), `#![forbid(unsafe_code)]` semantic cache engine |
+| `GPTCache` / `RedisVL` | Python semantic cache frameworks | Sub-microsecond L1 / sub-millisecond L2 Rust engine with deterministic adversarial FPR evaluation built in |
 
-## Requirements
+---
 
-- Stable Rust, edition 2021. Minimum supported Rust version has not been measured.
-- Dependencies: `serde`, `serde_json`, `thiserror`, `clap`. `clap` is a normal dependency because the binary lives in the same package. It is not behind a feature flag.
+## Measured Benchmarks & Adversarial Evals
 
-## Windows Download
+All measurements below were run on **Linux (`Intel(R) Core(TM) i5-9300H CPU @ 2.40GHz`, 8 hardware threads, `rustc 1.99.0`)**. Re-run the exact commands on your machine to verify.
 
-Prebuilt Windows (`x86_64`) executables (`micro-rag.exe`) and `SHA256SUMS.txt` checksums are available on [GitHub Releases](https://github.com/tahaenasraoui-debug/micro-rag/releases/latest).
-
-## Build
-
-```bash
-git clone https://github.com/tahaenasraoui-debug/micro-rag.git
-cd micro-rag
-cargo build --release
-```
-
-The release profile is `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`.
-
-## Demo
+### 1. Clustered 384d Retrieval (`10,000` vectors, `64` clusters, `top-10`, `200` queries)
 
 ```bash
-cargo run --release -- demo --wal-path ./demo_data.wal --threshold 0.92
+cargo run --release -- bench --num-vectors 10000 --dim 384 --top-k 10 --queries 200
 ```
 
-Ingests three 4-dimensional records, rebuilds the KD-tree, runs a cold query, then a nearby query that hits the cache, then deletes the WAL file. `0.92` is the threshold you passed. It is not a quality claim.
+| Index | Build Time | Est. RAM | Throughput | p50 Latency | p95 Latency | p99 Latency | Set Recall@10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Contiguous Flat** | 39.1 ms | 64.2 MB | 771 QPS | 1256.0 µs | 1645.3 µs | 1775.3 µs | 100.0% |
+| **HNSW (`m=16, ef=64`)** | 10958.2 ms | 67.4 MB | 5914 QPS | 165.0 µs | 207.2 µs | 259.9 µs | 100.0% |
 
-Output from one release run on Linux, `rustc 1.99.0`. Timings will differ on your machine.
+* Note: On `1,000` cached 384d entries in the same run, `SemanticCache` averaged **0.53 µs/q** for L1 exact hits, **60.07 µs/q** for L2 Flat, and **79.44 µs/q** for L2 HNSW — which is why `CacheIndexBackend::Auto` promotes a scope from Flat to HNSW at `2,048` entries.
 
-```text
-=== micro-rag End-to-End Pipeline Demo ===
-[1] Ingested 3 documents into KD-Tree and flushed CRC32 frames to "./demo_data.wal"
-[2] Cold Query (Cache MISS in 3.41µs):
-    Top Hit: sys-01 (score: 0.9989)
-    Output : Synthesized answer for 'How do seccomp filters isolate processes on Linux?': [sys-01] Linux namespaces and seccomp-bpf restrict syscall surfaces in sandboxes.
-[3] Paraphrased Query (Semantic Cache HIT in 277ns):
-    Matched: 'How do seccomp filters isolate processes on Linux?' (cosine: 0.9975 >= 0.92)
-    Output : Synthesized answer for 'How do seccomp filters isolate processes on Linux?': [sys-01] Linux namespaces and seccomp-bpf restrict syscall surfaces in sandboxes.
-```
-
-## Bench
+### 2. Criterion Microbenchmark Medians (`--warm-up-time 1 --measurement-time 2 --sample-size 20`)
 
 ```bash
-cargo run --release -- bench --num-vectors 10000 --dim 32 --top-k 5
+cargo bench --bench cache_and_index -- --warm-up-time 1 --measurement-time 2 --sample-size 20
 ```
 
-Same seeded vectors in a flat index and a KD-tree. Reports tree build time, 100 queries against each, and how often the top-k ids agree. Defaults if you omit the flags: 5000 vectors, 64 dimensions, top-5.
+| Benchmark | Flat / Baseline Median | HNSW / Optimized Median | Notes |
+| --- | ---: | ---: | --- |
+| `index_search_384d` (`2,000` vecs, top-10) | 169.71 µs | **110.57 µs** | 1.5× faster |
+| `index_search_384d` (`10,000` vecs, top-10) | 2.0786 ms | **221.70 µs** | 9.4× faster |
+| `index_search_768d` (`5,000` vecs, top-10) | 1.2317 ms | **403.48 µs** | 3.1× faster |
+| `semantic_cache_384d` (`l1_exact_hit_1000`) | — | **572.27 ns** | Before embedding needed |
+| `semantic_cache_384d` (`1,000` entries, L2) | **75.72 µs** | 102.96 µs | Flat wins `< 2,048` |
+| `semantic_cache_384d` (`5,000` entries, L2) | 522.95 µs | **323.73 µs** | HNSW wins at scale |
+| `semantic_cache_384d` (`l3_heuristic_guard_verify`) | — | **8.03 µs** | Per-candidate guard check |
+| `binary_wal_384d` (`crc32_1mib`) | — | **3.41 ms** (`293.4 MiB/s`) | Table-driven IEEE CRC32 |
+| `binary_wal_384d` (`append_buffered_single`) | — | **5.32 µs** | `SyncPolicy::None` |
+| `binary_wal_384d` (`replay_1000_docs`) | — | **8.35 ms** | Full CRC verification |
 
-One release run, same toolchain as the demo. Not a multi-run benchmark.
+### 3. Adversarial Semantic Cache FPR Evaluation (`60` pairs: `20` positive, `40` negative, `384d`)
 
-```text
-=== micro-rag Benchmark (10000 vectors, 32 dims, top-5) ===
-KD-Tree Build Time : 3.883194ms
-Flat Search (100q) : 39.189728ms (391.90 us/query)
-KD-Tree (100q)     : 23.824765ms (238.25 us/query) | Recall@5: 100.0%
+```bash
+cargo run --release -- eval
 ```
 
-Regenerate either block by re-running the command above it.
+Tests true paraphrases against calibrated adversarial negation flips, antonym conflicts, numeric/ID/code-literal swaps, multi-tenant/model/prompt scope mismatches, and topical near-misses:
 
-## Use it as a library
+| Threshold | Raw Prec | Raw Rec | Raw FPR | Guard+Scope Prec | Guard+Scope Rec | Guard+Scope FPR | Guard Blocks | Avg Lookup |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0.85` | 38.5% | 100.0% | 80.0% | **100.0%** | 95.0% | **0.0%** | 25 | 5.69 µs |
+| `0.88` | 38.5% | 100.0% | 80.0% | **100.0%** | 95.0% | **0.0%** | 25 | 5.40 µs |
+| `0.90` | 38.5% | 100.0% | 80.0% | **100.0%** | 95.0% | **0.0%** | 25 | 5.58 µs |
+| `0.92` | 36.0% | 90.0% | 80.0% | **100.0%** | 90.0% | **0.0%** | 24 | 5.39 µs |
+| `0.94` | 20.0% | 35.0% | 70.0% | **100.0%** | 35.0% | **0.0%** | 20 | 4.08 µs |
+| `0.96` | 5.6% | 5.0% | 42.5% | **100.0%** | 5.0% | **0.0%** | 9 | 2.96 µs |
+
+You can also evaluate your own real embeddings (e.g. from `fastembed`, OpenAI, or Ollama) via JSONL:
+
+```bash
+cargo run --release -- eval --dataset ./my_pairs.jsonl
+```
+
+---
+
+## Use It as a Library
+
+Add `micro-rag` without pulling in `clap` or `serde_json`:
+
+```toml
+[dependencies]
+micro-rag = { version = "0.2.0", default-features = false }
+```
+
+### 1. Standalone Semantic Cache (`SemanticCacheEngine`)
 
 ```rust
-use micro_rag::index::{DocumentRecord, IndexType};
-use micro_rag::math::Metric;
-use micro_rag::{MicroRagEngine, RagResponse};
-use std::collections::BTreeMap;
+use micro_rag::cache::{CacheConfig, CacheScope, UsageMetadata};
+use micro_rag::storage::WalOptions;
+use micro_rag::{CacheOutcome, ComputeResult, SemanticCacheEngine};
 use std::path::Path;
+use std::time::Duration;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = CacheConfig::new(4096, 384, 0.92)
+        .with_ttl(Duration::from_secs(3600));
+
+    let mut cache = SemanticCacheEngine::new(
+        config,
+        Some(Path::new("semantic_cache.wal")),
+        WalOptions::default(),
+    )?;
+
+    let scope = CacheScope::new("acme-prod")
+        .with_model("gpt-4o-mini")
+        .with_prompt_hash("support-v3");
+
+    let query = "How do I cancel my annual subscription?";
+
+    // Optional pre-embedding L1 exact check
+    if let Some(hit) = cache.lookup_exact(&scope, query) {
+        println!("L1 exact hit: {}", hit.completion);
+        return Ok(());
+    }
+
+    let query_vec = vec![0.1_f32; 384]; // supply your embedding model output
+    match cache.get_or_compute::<std::convert::Infallible, _>(
+        &scope,
+        query,
+        &query_vec,
+        || {
+            Ok(ComputeResult::new("Open Billing -> Cancel Plan.")
+                .with_tags(["billing", "faq"])
+                .with_usage(UsageMetadata {
+                    input_tokens: 220,
+                    output_tokens: 48,
+                    latency_ms: 450,
+                    cost_micros: 190,
+                }))
+        },
+    )? {
+        CacheOutcome::Hit(hit) => println!("{:?} hit: {}", hit.layer, hit.completion),
+        CacheOutcome::Computed { completion, .. } => println!("computed: {completion}"),
+    }
+
+    // Invalidate stale responses by tag or scope
+    cache.invalidate_tag("billing")?;
+    cache.compact()?;
+    Ok(())
+}
+```
+
+For multi-threaded servers, wrap `SemanticCacheEngine` in `ConcurrentSemanticCacheEngine` (or `SemanticCache` in `ConcurrentSemanticCache`), and `VectorIndex::search(&self)` / `search_filtered(&self)` natively support concurrent shared reads.
+
+### 2. Embedded Vector Store + Auto-Invalidating Cache (`MicroRagEngine`)
+
+```rust
+use micro_rag::cache::{CacheConfig, CacheScope};
+use micro_rag::hnsw::HnswConfig;
+use micro_rag::index::{DocumentRecord, IndexType, SearchFilter};
+use micro_rag::math::Metric;
+use micro_rag::storage::WalOptions;
+use micro_rag::{ComputeResult, MicroRagEngine, RagResponse};
+use std::collections::BTreeMap;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut engine = MicroRagEngine::new(
         4,
         Metric::Cosine,
-        IndexType::KdTree,
-        256,
-        0.92,
-        Some(Path::new("production.wal")),
+        IndexType::Hnsw(HnswConfig::default()),
+        CacheConfig::new(256, 4, 0.92),
+        None,
+        WalOptions::default(),
     )?;
 
     engine.ingest(DocumentRecord {
-        id: "arch-wiki-01".into(),
+        id: "arch-01".into(),
         vector: vec![0.91, 0.22, 0.10, 0.05],
-        text: "Use pacman -Syu to synchronize and update all system packages.".into(),
+        text: "Use pacman -Syu to synchronize and update packages.".into(),
         metadata: BTreeMap::from([("distro".into(), "arch".into())]),
     })?;
 
-    // Optional. A dirty KD-tree rebuilds itself on the next non-dot-product search.
-    engine.index.rebuild_index()?;
+    let scope = CacheScope::new("docs").with_model("local-llm");
+    let filter = SearchFilter::Equals {
+        key: "distro".into(),
+        value: "arch".into(),
+    };
 
-    match engine.query(
-        "How do I update packages on Arch Linux?",
+    // Different `top_k` or `filter` automatically isolates the cache scope.
+    // Returned context docs automatically tag the cached answer with `doc:<id>`,
+    // so subsequent `ingest` updates or `delete("arch-01")` invalidate it.
+    match engine.query_with::<std::convert::Infallible, _>(
+        &scope,
+        "How do I update Arch Linux?",
         &[0.90, 0.25, 0.08, 0.04],
         3,
+        &filter,
+        |ctx| Ok(ComputeResult::new(format!("Answer from {}", ctx[0].id))),
     )? {
-        RagResponse::CacheHit(hit) => {
-            println!("cache hit {:.4}: {}", hit.similarity, hit.completion);
-        }
-        RagResponse::Retrieved { context, completion } => {
-            println!("retrieved {}: {completion}", context.len());
+        RagResponse::CacheHit(hit) => println!("cache hit: {}", hit.completion),
+        RagResponse::Retrieved { context, completion, .. } => {
+            println!("retrieved {} docs -> {completion}", context.len());
         }
     }
     Ok(())
 }
 ```
 
-`ingest` checks the dimension, finiteness (rejecting `NaN`/`Inf`), and, for cosine, a non-zero L2 norm before it appends. A rejected record is not written to the log.
+---
 
-Scores, higher is more similar:
+## Operational CLI
 
-| Metric | Score |
-| --- | --- |
-| `Metric::Cosine` | cosine in [-1, 1] |
-| `Metric::DotProduct` | dot product |
-| `Metric::Euclidean` | negative L2 distance |
+```bash
+# End-to-end semantic cache, guard, scope isolation, doc invalidation & WAL repair demo
+cargo run --release -- demo
 
-`dot_product` and `squared_euclidean_distance` use 4-wide sums so LLVM can autovectorize. `cosine_similarity` does not. There are no SIMD intrinsics.
+# Clustered high-dimensional retrieval + cache benchmark
+cargo run --release -- bench --num-vectors 10000 --dim 384 --top-k 10 --queries 200
+
+# Adversarial FPR threshold sweep (built-in 60 pairs or custom JSONL)
+cargo run --release -- eval
+cargo run --release -- eval --dataset ./pairs.jsonl
+
+# Binary WAL v2 operations
+cargo run --release -- wal inspect ./semantic_cache.wal
+cargo run --release -- wal repair ./semantic_cache.wal
+cargo run --release -- wal compact ./semantic_cache.wal
+```
+
+Prebuilt binaries for Linux (`x86_64`), Windows (`x86_64`), and macOS (`aarch64`) plus `SHA256SUMS.txt` are published via [GitHub Releases](https://github.com/tahaenasraoui-debug/micro-rag/releases/latest).
+
+---
+
+## What You Do Not Get (Honest Boundaries)
+
+- **No bundled embedding model or LLM:** You compute query/document embeddings (e.g. via `fastembed`, OpenAI, or Ollama) and supply your own generation callback.
+- **No HTTP/gRPC server:** `micro-rag` is an embedded Rust library and local maintenance CLI.
+- **Lexical heuristic guard:** `HeuristicSafetyGuard` catches negation parity flips, curated action/state antonyms, numeric/ID/version substitutions, and quoted literal mismatches in ~8 µs; subtle semantic paraphrases with differing surface digits can require a custom `CacheGuard` (such as a cross-encoder).
+- **WAL v2 binary format:** Files use `MRAGWAL2` binary framing (v0.1.0 NDJSON WALs are not automatically migrated).
+- **`studio/` directory:** `studio/` is a legacy standalone TypeScript/React web playground (using an in-browser JS approximation, not backed by the Rust crate) preserved for reference and excluded from GitHub language statistics via `.gitattributes`.
+
+---
 
 ## Layout
 
 ```text
 micro-rag/
 ├── .github/workflows/
-│   ├── ci.yml
-│   └── release.yml
-├── docs/assets/
-│   ├── demo.gif             # Interactive Studio walkthrough GIF
-│   ├── desktop.png          # Studio desktop screenshot (1440x900)
-│   └── mobile.png           # Studio mobile screenshot (390x844)
-├── .gitignore
-├── Cargo.lock
-├── Cargo.toml
-├── LICENSE
-├── README.md
-├── rustfmt.toml
+│   ├── ci.yml                     # Ubuntu, Windows, macOS test/clippy/bench-compile + Studio
+│   └── release.yml                # Multi-platform release builds + SHA256SUMS
+├── benches/
+│   └── cache_and_index.rs         # Criterion 384d/768d HNSW, Cache, and Binary WAL benchmarks
 ├── src/
-│   ├── lib.rs               # MicroRagEngine
-│   ├── main.rs              # demo and bench
-│   ├── math.rs
-│   ├── index.rs             # Flat and KD-tree
-│   ├── storage.rs           # WAL
-│   └── cache.rs
-└── studio/                  # standalone TypeScript web playground (not backed by the Rust crate)
+│   ├── lib.rs                     # SemanticCacheEngine, ConcurrentSemanticCacheEngine, MicroRagEngine
+│   ├── main.rs                    # Feature-gated CLI: demo, bench, eval, wal inspect/compact/repair
+│   ├── math.rs                    # f64-validated norms & as_chunks::<8>() distance kernels
+│   ├── hnsw.rs                    # Pure safe Rust HNSW graph (&self concurrent search)
+│   ├── index.rs                   # Contiguous slabs, tombstones/compaction, SearchFilter
+│   ├── cache.rs                   # L1 Exact -> L2 Scoped HNSW/Flat -> L3 Guard, TTL, tag invalidation
+│   ├── storage.rs                 # Binary WAL v2 (MRAGWAL2), CRC32, lock, torn-tail recovery, atomic compact
+│   └── eval.rs                    # Adversarial FPR & recall threshold-sweep harness
+├── tests/
+│   └── integration_and_props.rs   # proptest state-machine, exhaustive torn-tail byte fuzzing, concurrency
+└── studio/                        # Legacy standalone TypeScript playground (linguist-vendored)
 ```
 
-`studio/` is a standalone TypeScript/React web playground (TanStack Start + Vite) that mirrors the algorithms in TypeScript for interactive browser exploration; it is not backed by the Rust crate.
+---
 
-## Tests
+## Verification
 
 ```bash
-cargo test --all-targets --all-features
-cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
-
-# Studio playground checks
-cd studio && npm run lint && npm run typecheck && npm test && npm run build
+cargo check --no-default-features
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets --all-features
+cargo test --release --all-targets --all-features
+cargo bench --no-run
 ```
-
-## Contributing
-
-Contributions, bug reports, and feature suggestions are welcome. For larger changes or new features, please open an issue first to discuss the approach before writing code.
-
-1. Fork the repository and create a branch from `main` (e.g., `git checkout -b fix/short-description` or `feat/short-description`).
-2. Keep pull requests focused on a single change and follow the existing code style.
-3. Run the local checks before opening a PR:
-
-   ```bash
-   cargo fmt --all -- --check
-   cargo clippy --all-targets --all-features -- -D warnings
-   cargo test --all-targets --all-features
-   ```
-
-4. Open a Pull Request describing what changed and why (link any related issue).
-
-Keep the Rust crate's dependency footprint small (no database clients, HTTP servers, or ML runtimes). If modifying `studio/`, also run `cd studio && npm run lint && npm run typecheck && npm test && npm run build`.
-
-When reporting bugs, please include steps to reproduce, expected vs. actual behavior, and your environment details (OS and Rust toolchain version).
 
 ## License
 
