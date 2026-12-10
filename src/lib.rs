@@ -306,8 +306,34 @@ impl ConcurrentSemanticCacheEngine {
     where
         F: FnOnce() -> Result<ComputeResult, E>,
     {
-        self.lock()
-            .get_or_compute(scope, query_text, query_embedding, compute)
+        let lookup = { self.lock().lookup(scope, query_text, query_embedding)? };
+        if let Some(hit) = lookup.hit {
+            return Ok(CacheOutcome::Hit(hit));
+        }
+
+        // Run compute outside the mutex so slow generation callbacks do not block other callers.
+        let computed = compute().map_err(EngineError::Compute)?;
+        let entry_id = if computed.cacheable {
+            let id = self.lock().insert(CacheInsert {
+                scope: scope.clone(),
+                query_text: query_text.to_string(),
+                query_embedding: query_embedding.to_vec(),
+                completion: computed.completion.clone(),
+                tags: computed.tags,
+                ttl: computed.ttl,
+                usage: computed.usage,
+            })?;
+            Some(id)
+        } else {
+            None
+        };
+
+        Ok(CacheOutcome::Computed {
+            entry_id,
+            completion: computed.completion,
+            best_similarity: lookup.best_similarity,
+            guard_rejected: lookup.guard_rejected,
+        })
     }
 
     pub fn remove(&self, entry_id: u64) -> Result<bool, StorageError> {
@@ -751,5 +777,38 @@ mod tests {
 
         drop(engine);
         cleanup(&path);
+    }
+
+    #[test]
+    fn test_concurrent_semantic_cache_engine_releases_lock_during_compute() {
+        let engine = Arc::new(ConcurrentSemanticCacheEngine::new(
+            SemanticCacheEngine::new(CacheConfig::new(16, 3, 0.92), None, WalOptions::default())
+                .unwrap(),
+        ));
+        let scope = CacheScope::new("org-1");
+
+        let out = engine
+            .get_or_compute::<&'static str, _>(&scope, "What is Rust?", &[1.0, 0.0, 0.0], || {
+                // Would deadlock if the mutex were held across compute().
+                let stats = engine.stats();
+                assert_eq!(stats.misses, 1);
+                Ok(ComputeResult::new("A systems programming language."))
+            })
+            .unwrap();
+
+        assert!(matches!(
+            out,
+            CacheOutcome::Computed {
+                entry_id: Some(_),
+                ..
+            }
+        ));
+
+        let hit = engine
+            .get_or_compute::<&'static str, _>(&scope, "What is Rust?", &[1.0, 0.0, 0.0], || {
+                panic!("compute must not run on cache hit")
+            })
+            .unwrap();
+        assert!(matches!(hit, CacheOutcome::Hit(_)));
     }
 }
