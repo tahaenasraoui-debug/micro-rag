@@ -1,5 +1,6 @@
 use crate::math::{dot_product_unchecked, squared_euclidean_unchecked, Metric, VectorError};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -116,10 +117,8 @@ struct BitVisited {
 }
 
 impl BitVisited {
-    fn new(len: usize) -> Self {
-        Self {
-            words: vec![0; len.div_ceil(64)],
-        }
+    const fn empty() -> Self {
+        Self { words: Vec::new() }
     }
 
     fn reset(&mut self, len: usize) {
@@ -127,9 +126,7 @@ impl BitVisited {
         if self.words.len() < needed {
             self.words.resize(needed, 0);
         }
-        for w in &mut self.words[..needed] {
-            *w = 0;
-        }
+        self.words[..needed].fill(0);
     }
 
     #[inline]
@@ -144,6 +141,47 @@ impl BitVisited {
             true
         }
     }
+}
+
+struct SearchScratch {
+    visited: BitVisited,
+    candidates: BinaryHeap<MinDistNode>,
+    beam_results: BinaryHeap<MaxDistNode>,
+    valid_results: BinaryHeap<MaxDistNode>,
+}
+
+impl SearchScratch {
+    const fn new() -> Self {
+        Self {
+            visited: BitVisited::empty(),
+            candidates: BinaryHeap::new(),
+            beam_results: BinaryHeap::new(),
+            valid_results: BinaryHeap::new(),
+        }
+    }
+
+    fn prepare(&mut self, node_count: usize) {
+        self.visited.reset(node_count);
+        self.candidates.clear();
+        self.beam_results.clear();
+        self.valid_results.clear();
+    }
+}
+
+thread_local! {
+    static SEARCH_SCRATCH: RefCell<SearchScratch> = const { RefCell::new(SearchScratch::new()) };
+}
+
+#[inline]
+fn with_search_scratch<R>(f: impl FnOnce(&mut SearchScratch) -> R) -> R {
+    SEARCH_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => f(&mut scratch),
+        Err(_) => {
+            // Re-entrant search invoked from inside an `is_valid` predicate: fall back safely.
+            let mut fallback = SearchScratch::new();
+            f(&mut fallback)
+        }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -276,50 +314,53 @@ impl HnswGraph {
             }
         }
 
-        let mut visited = BitVisited::new(self.nodes.len());
         let top_connect = level.min(self.max_level);
-        for lc in (0..=top_connect).rev() {
-            visited.reset(self.nodes.len());
-            let candidates = self.search_layer_build(
-                slab,
-                q_vec,
-                curr_obj,
-                self.config.ef_construction,
-                lc,
-                slot,
-                &mut visited,
-            );
-            let m_max = if lc == 0 {
-                self.config.m * 2
-            } else {
-                self.config.m
-            };
-            let selected = self.select_neighbors_heuristic(slab, q_vec, &candidates, m_max);
-            self.nodes[slot].neighbors[lc] = selected.clone();
+        with_search_scratch(|scratch| {
+            for lc in (0..=top_connect).rev() {
+                let candidates = self.search_layer_build(
+                    slab,
+                    q_vec,
+                    curr_obj,
+                    self.config.ef_construction,
+                    lc,
+                    slot,
+                    scratch,
+                );
+                let m_max = if lc == 0 {
+                    self.config.m * 2
+                } else {
+                    self.config.m
+                };
+                let selected = self.select_neighbors_heuristic(slab, q_vec, &candidates, m_max);
+                self.nodes[slot].neighbors[lc] = selected.clone();
 
-            for &nb in &selected {
-                if nb == slot {
-                    continue;
+                for &nb in &selected {
+                    if nb == slot {
+                        continue;
+                    }
+                    if !self.nodes[nb].neighbors[lc].contains(&slot) {
+                        self.nodes[nb].neighbors[lc].push(slot);
+                    }
+                    if self.nodes[nb].neighbors[lc].len() > m_max {
+                        let nb_vec = self.slot_slice(slab, nb);
+                        let mut nb_cands: Vec<(f32, usize)> = self.nodes[nb].neighbors[lc]
+                            .iter()
+                            .map(|&other| {
+                                (self.distance(nb_vec, self.slot_slice(slab, other)), other)
+                            })
+                            .collect();
+                        nb_cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                        let pruned =
+                            self.select_neighbors_heuristic(slab, nb_vec, &nb_cands, m_max);
+                        self.nodes[nb].neighbors[lc] = pruned;
+                    }
                 }
-                if !self.nodes[nb].neighbors[lc].contains(&slot) {
-                    self.nodes[nb].neighbors[lc].push(slot);
-                }
-                if self.nodes[nb].neighbors[lc].len() > m_max {
-                    let nb_vec = self.slot_slice(slab, nb);
-                    let mut nb_cands: Vec<(f32, usize)> = self.nodes[nb].neighbors[lc]
-                        .iter()
-                        .map(|&other| (self.distance(nb_vec, self.slot_slice(slab, other)), other))
-                        .collect();
-                    nb_cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                    let pruned = self.select_neighbors_heuristic(slab, nb_vec, &nb_cands, m_max);
-                    self.nodes[nb].neighbors[lc] = pruned;
+
+                if let Some(&(_, closest)) = candidates.first() {
+                    curr_obj = closest;
                 }
             }
-
-            if let Some(&(_, closest)) = candidates.first() {
-                curr_obj = closest;
-            }
-        }
+        });
 
         if level > self.max_level {
             self.max_level = level;
@@ -336,46 +377,55 @@ impl HnswGraph {
         ef: usize,
         level: usize,
         exclude_id: usize,
-        visited: &mut BitVisited,
+        scratch: &mut SearchScratch,
     ) -> Vec<(f32, usize)> {
-        let mut candidates = BinaryHeap::new();
-        let mut results = BinaryHeap::new();
+        scratch.prepare(self.nodes.len());
 
-        visited.visit(exclude_id);
-        visited.visit(entry_id);
+        scratch.visited.visit(exclude_id);
+        scratch.visited.visit(entry_id);
         let entry_dist = self.distance(query_repr, self.slot_slice(slab, entry_id));
-        candidates.push(MinDistNode {
+        scratch.candidates.push(MinDistNode {
             dist: entry_dist,
             id: entry_id,
         });
-        results.push(MaxDistNode {
+        scratch.beam_results.push(MaxDistNode {
             dist: entry_dist,
             id: entry_id,
         });
 
-        while let Some(curr) = candidates.pop() {
-            let worst_dist = results.peek().map_or(f32::INFINITY, |w| w.dist);
-            if curr.dist > worst_dist && results.len() >= ef {
+        while let Some(curr) = scratch.candidates.pop() {
+            let worst_dist = scratch
+                .beam_results
+                .peek()
+                .map_or(f32::INFINITY, |w| w.dist);
+            if curr.dist > worst_dist && scratch.beam_results.len() >= ef {
                 break;
             }
 
             for &nb in &self.nodes[curr.id].neighbors[level] {
-                if !visited.visit(nb) {
+                if !scratch.visited.visit(nb) {
                     continue;
                 }
                 let d = self.distance(query_repr, self.slot_slice(slab, nb));
-                let worst_dist = results.peek().map_or(f32::INFINITY, |w| w.dist);
-                if results.len() < ef || d < worst_dist {
-                    candidates.push(MinDistNode { dist: d, id: nb });
-                    results.push(MaxDistNode { dist: d, id: nb });
-                    if results.len() > ef {
-                        results.pop();
+                let worst_dist = scratch
+                    .beam_results
+                    .peek()
+                    .map_or(f32::INFINITY, |w| w.dist);
+                if scratch.beam_results.len() < ef || d < worst_dist {
+                    scratch.candidates.push(MinDistNode { dist: d, id: nb });
+                    scratch.beam_results.push(MaxDistNode { dist: d, id: nb });
+                    if scratch.beam_results.len() > ef {
+                        scratch.beam_results.pop();
                     }
                 }
             }
         }
 
-        let mut sorted: Vec<(f32, usize)> = results.into_iter().map(|n| (n.dist, n.id)).collect();
+        let mut sorted: Vec<(f32, usize)> = scratch
+            .beam_results
+            .drain()
+            .map(|n| (n.dist, n.id))
+            .collect();
         sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         sorted
     }
@@ -456,65 +506,217 @@ impl HnswGraph {
         }
 
         let ef = ef_override.unwrap_or(self.config.ef_search).max(k * 2);
-        let mut visited = BitVisited::new(self.nodes.len());
-        let mut candidates = BinaryHeap::new();
-        let mut beam_results = BinaryHeap::new();
-        let mut valid_results = BinaryHeap::new();
+        with_search_scratch(|scratch| {
+            scratch.prepare(self.nodes.len());
 
-        visited.visit(curr_obj);
-        candidates.push(MinDistNode {
-            dist: curr_dist,
-            id: curr_obj,
-        });
-        beam_results.push(MaxDistNode {
-            dist: curr_dist,
-            id: curr_obj,
-        });
-        if is_valid(curr_obj) {
-            valid_results.push(MaxDistNode {
+            scratch.visited.visit(curr_obj);
+            scratch.candidates.push(MinDistNode {
                 dist: curr_dist,
                 id: curr_obj,
             });
-            if valid_results.len() > k {
-                valid_results.pop();
-            }
-        }
-
-        while let Some(curr) = candidates.pop() {
-            let worst_beam = beam_results.peek().map_or(f32::INFINITY, |w| w.dist);
-            if curr.dist > worst_beam && beam_results.len() >= ef {
-                break;
-            }
-
-            for &nb in &self.nodes[curr.id].neighbors[0] {
-                if !visited.visit(nb) {
-                    continue;
+            scratch.beam_results.push(MaxDistNode {
+                dist: curr_dist,
+                id: curr_obj,
+            });
+            if is_valid(curr_obj) {
+                scratch.valid_results.push(MaxDistNode {
+                    dist: curr_dist,
+                    id: curr_obj,
+                });
+                if scratch.valid_results.len() > k {
+                    scratch.valid_results.pop();
                 }
-                let d = self.distance(query_repr, self.slot_slice(slab, nb));
-                let worst_beam = beam_results.peek().map_or(f32::INFINITY, |w| w.dist);
-                if beam_results.len() < ef || d < worst_beam {
-                    candidates.push(MinDistNode { dist: d, id: nb });
-                    beam_results.push(MaxDistNode { dist: d, id: nb });
-                    if beam_results.len() > ef {
-                        beam_results.pop();
-                    }
+            }
 
-                    if is_valid(nb) {
-                        let worst_valid = valid_results.peek().map_or(f32::INFINITY, |w| w.dist);
-                        if valid_results.len() < k || d < worst_valid {
-                            valid_results.push(MaxDistNode { dist: d, id: nb });
-                            if valid_results.len() > k {
-                                valid_results.pop();
+            while let Some(curr) = scratch.candidates.pop() {
+                let worst_beam = scratch
+                    .beam_results
+                    .peek()
+                    .map_or(f32::INFINITY, |w| w.dist);
+                if curr.dist > worst_beam && scratch.beam_results.len() >= ef {
+                    break;
+                }
+
+                for &nb in &self.nodes[curr.id].neighbors[0] {
+                    if !scratch.visited.visit(nb) {
+                        continue;
+                    }
+                    let d = self.distance(query_repr, self.slot_slice(slab, nb));
+                    let worst_beam = scratch
+                        .beam_results
+                        .peek()
+                        .map_or(f32::INFINITY, |w| w.dist);
+                    if scratch.beam_results.len() < ef || d < worst_beam {
+                        scratch.candidates.push(MinDistNode { dist: d, id: nb });
+                        scratch.beam_results.push(MaxDistNode { dist: d, id: nb });
+                        if scratch.beam_results.len() > ef {
+                            scratch.beam_results.pop();
+                        }
+
+                        if is_valid(nb) {
+                            let worst_valid = scratch
+                                .valid_results
+                                .peek()
+                                .map_or(f32::INFINITY, |w| w.dist);
+                            if scratch.valid_results.len() < k || d < worst_valid {
+                                scratch.valid_results.push(MaxDistNode { dist: d, id: nb });
+                                if scratch.valid_results.len() > k {
+                                    scratch.valid_results.pop();
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        let mut out: Vec<(usize, f32)> =
-            valid_results.into_iter().map(|n| (n.id, n.dist)).collect();
-        out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        out
+            let mut out: Vec<(usize, f32)> = scratch
+                .valid_results
+                .drain()
+                .map(|n| (n.id, n.dist))
+                .collect();
+            out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            out
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::l2_normalize;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::Arc;
+    use std::thread;
+
+    fn build_test_graph(n: usize, dim: usize) -> (HnswGraph, Vec<f32>) {
+        let mut graph = HnswGraph::new(dim, Metric::Cosine, HnswConfig::default()).unwrap();
+        let mut slab = Vec::with_capacity(n * dim);
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut next_f32 = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let val = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            ((val >> 40) as f32 / (1_u64 << 24) as f32) * 2.0 - 1.0
+        };
+
+        for slot in 0..n {
+            let mut v: Vec<f32> = (0..dim).map(|_| next_f32()).collect();
+            l2_normalize(&mut v).unwrap();
+            slab.extend_from_slice(&v);
+            graph.insert(slot, &slab);
+        }
+        (graph, slab)
+    }
+
+    #[test]
+    fn test_search_reuses_thread_local_scratch_buffers() {
+        let (graph, slab) = build_test_graph(32, 4);
+        let query = &slab[0..4];
+
+        let first = graph.search(&slab, query, 5, None, |_| true);
+        assert_eq!(first.len(), 5);
+
+        let (words_ptr, words_cap, cand_cap, beam_cap, valid_cap) = SEARCH_SCRATCH.with(|cell| {
+            let s = cell.borrow();
+            (
+                s.visited.words.as_ptr(),
+                s.visited.words.capacity(),
+                s.candidates.capacity(),
+                s.beam_results.capacity(),
+                s.valid_results.capacity(),
+            )
+        });
+        assert!(words_cap > 0);
+        assert!(cand_cap > 0);
+        assert!(beam_cap > 0);
+        assert!(valid_cap > 0);
+
+        let second = graph.search(&slab, query, 5, None, |_| true);
+        assert_eq!(first, second);
+
+        let (words_ptr2, words_cap2, cand_cap2, beam_cap2, valid_cap2) =
+            SEARCH_SCRATCH.with(|cell| {
+                let s = cell.borrow();
+                (
+                    s.visited.words.as_ptr(),
+                    s.visited.words.capacity(),
+                    s.candidates.capacity(),
+                    s.beam_results.capacity(),
+                    s.valid_results.capacity(),
+                )
+            });
+        assert_eq!(words_ptr, words_ptr2);
+        assert_eq!(words_cap, words_cap2);
+        assert_eq!(cand_cap, cand_cap2);
+        assert_eq!(beam_cap, beam_cap2);
+        assert_eq!(valid_cap, valid_cap2);
+    }
+
+    #[test]
+    fn test_search_reentrant_predicate_does_not_panic() {
+        let (graph, slab) = build_test_graph(32, 4);
+        let query = &slab[4..8];
+
+        let inner_results: RefCell<Option<Vec<(usize, f32)>>> = RefCell::new(None);
+        let outer_results = graph.search(&slab, query, 4, None, |slot| {
+            if inner_results.borrow().is_none() {
+                let inner = graph.search(&slab, query, 3, None, |_| true);
+                assert_eq!(inner.len(), 3);
+                assert!(inner.windows(2).all(|w| w[0].1 <= w[1].1));
+                *inner_results.borrow_mut() = Some(inner);
+            }
+            slot % 2 == 0
+        });
+
+        assert!(inner_results.borrow().is_some());
+        assert!(!outer_results.is_empty());
+        assert!(outer_results.iter().all(|&(slot, _)| slot % 2 == 0));
+        assert!(outer_results.windows(2).all(|w| w[0].1 <= w[1].1));
+    }
+
+    #[test]
+    fn test_search_recovers_cleanly_after_predicate_panic() {
+        let (graph, slab) = build_test_graph(32, 4);
+        let query = &slab[8..12];
+        let expected = graph.search(&slab, query, 5, None, |_| true);
+
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let _ = graph.search(&slab, query, 5, None, |slot| {
+                if slot != 0 {
+                    panic!("simulated predicate panic");
+                }
+                true
+            });
+        }));
+        assert!(res.is_err());
+
+        let after_panic = graph.search(&slab, query, 5, None, |_| true);
+        assert_eq!(expected, after_panic);
+    }
+
+    #[test]
+    fn test_search_concurrent_threads_isolated_scratch() {
+        let shared = Arc::new(build_test_graph(64, 8));
+        let query = shared.1[0..8].to_vec();
+        let expected = shared.0.search(&shared.1, &query, 6, None, |_| true);
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let shared = Arc::clone(&shared);
+                let q = query.clone();
+                let exp = expected.clone();
+                thread::spawn(move || {
+                    for _ in 0..20 {
+                        let got = shared.0.search(&shared.1, &q, 6, None, |_| true);
+                        assert_eq!(got, exp);
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }
