@@ -11,6 +11,8 @@ use thiserror::Error;
 pub enum CacheError {
     #[error("Cache capacity must be greater than 0")]
     InvalidCapacity,
+    #[error("Candidate probe count must be greater than 0")]
+    InvalidCandidateProbeK,
     #[error("Similarity threshold must be finite and within 0.0..=1.0, got {0}")]
     InvalidThreshold(f32),
     #[error("Invalid HNSW configuration: {0}")]
@@ -81,6 +83,12 @@ impl Default for CacheIndexBackend {
     }
 }
 
+const DEFAULT_CANDIDATE_PROBE_K: usize = 16;
+
+fn default_candidate_probe_k() -> usize {
+    DEFAULT_CANDIDATE_PROBE_K
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CacheConfig {
     pub capacity: usize,
@@ -90,6 +98,8 @@ pub struct CacheConfig {
     pub index_backend: CacheIndexBackend,
     pub normalize_exact_queries: bool,
     pub high_confidence_bypass_guard: Option<f32>,
+    #[serde(default = "default_candidate_probe_k")]
+    pub candidate_probe_k: usize,
 }
 
 impl CacheConfig {
@@ -102,6 +112,7 @@ impl CacheConfig {
             index_backend: CacheIndexBackend::default(),
             normalize_exact_queries: true,
             high_confidence_bypass_guard: None,
+            candidate_probe_k: DEFAULT_CANDIDATE_PROBE_K,
         }
     }
 
@@ -125,12 +136,21 @@ impl CacheConfig {
         self
     }
 
+    /// Sets the maximum number of live L2 semantic candidates evaluated per lookup.
+    pub fn with_candidate_probe_k(mut self, k: usize) -> Self {
+        self.candidate_probe_k = k;
+        self
+    }
+
     pub fn validate(&self) -> Result<(), CacheError> {
         if self.dim == 0 {
             return Err(CacheError::Vector(VectorError::EmptyVector));
         }
         if self.capacity == 0 {
             return Err(CacheError::InvalidCapacity);
+        }
+        if self.candidate_probe_k == 0 {
+            return Err(CacheError::InvalidCandidateProbeK);
         }
         if !self.similarity_threshold.is_finite()
             || !(0.0..=1.0).contains(&self.similarity_threshold)
@@ -765,18 +785,21 @@ impl ScopeVecStore {
             let raw = hnsw.search(&self.slab, unit_query, k, Some(ef), |local| {
                 self.arena_slots[local].is_some()
             });
-            let mut out: Vec<(usize, f32)> = raw
-                .into_iter()
-                .filter_map(|(local, _)| {
-                    let arena_slot = self.arena_slots[local]?;
-                    let start = local * self.dim;
-                    let sim =
-                        cosine_unit_unchecked(unit_query, &self.slab[start..start + self.dim]);
-                    Some((arena_slot, sim))
-                })
-                .collect();
-            out.sort_by(|a, b| b.1.total_cmp(&a.1));
-            return out;
+            if raw.len() >= k || raw.len() == self.live_count {
+                let mut out: Vec<(usize, f32)> = raw
+                    .into_iter()
+                    .filter_map(|(local, _)| {
+                        let arena_slot = self.arena_slots[local]?;
+                        let start = local * self.dim;
+                        let sim =
+                            cosine_unit_unchecked(unit_query, &self.slab[start..start + self.dim]);
+                        Some((arena_slot, sim))
+                    })
+                    .collect();
+                out.sort_by(|a, b| b.1.total_cmp(&a.1));
+                return out;
+            }
+            // Fall through to flat scan when tombstones/graph sparsity truncate HNSW below k.
         }
 
         let mut top: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
@@ -787,8 +810,8 @@ impl ScopeVecStore {
             let start = local * self.dim;
             let sim = cosine_unit_unchecked(unit_query, &self.slab[start..start + self.dim]);
             if top.len() < k || top.last().is_some_and(|w| sim > w.1) {
-                top.push((arena_slot, sim));
-                top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let pos = top.partition_point(|x| x.1.total_cmp(&sim) != std::cmp::Ordering::Less);
+                top.insert(pos, (arena_slot, sim));
                 if top.len() > k {
                     top.pop();
                 }
@@ -929,57 +952,85 @@ impl SemanticCache {
         l2_normalize(&mut unit_query)?;
 
         let now = self.clock.now_ms();
-        let candidates = match self.scopes.get(scope) {
-            Some(store) => store.search_top_k(&unit_query, 5),
-            None => {
-                self.stats.misses += 1;
-                return Ok(CacheLookup {
-                    hit: None,
-                    best_similarity: None,
-                    guard_rejected: None,
-                });
-            }
-        };
+        if !self.scopes.contains_key(scope) {
+            self.stats.misses += 1;
+            return Ok(CacheLookup {
+                hit: None,
+                best_similarity: None,
+                guard_rejected: None,
+            });
+        }
 
+        let probe_limit = self.config.candidate_probe_k;
         let mut best_sim: Option<f32> = None;
         let mut first_guard_rejection: Option<GuardRejectionReason> = None;
         let mut winning_slot: Option<(usize, f32)> = None;
+        let mut rejected_slots: Vec<usize> = Vec::new();
+        let mut live_checked = 0usize;
 
-        for (arena_slot, sim) in candidates {
-            if self.is_slot_expired(arena_slot, now) {
-                self.remove_arena_slot(arena_slot);
-                self.stats.ttl_expirations += 1;
-                continue;
-            }
-            if best_sim.is_none() {
-                best_sim = Some(sim);
-            }
-            if sim < self.config.similarity_threshold {
+        while let Some(store) = self.scopes.get(scope) {
+            let candidates = store.search_top_k(&unit_query, probe_limit);
+            if candidates.is_empty() {
                 break;
             }
 
-            let bypass = self
-                .config
-                .high_confidence_bypass_guard
-                .is_some_and(|b| sim >= b);
+            let mut expired_in_batch = 0usize;
+            let mut hit_below_threshold = false;
 
-            if !bypass {
-                let matched_query = self.arena[arena_slot]
-                    .as_ref()
-                    .map(|e| e.query_text.as_str())
-                    .unwrap_or("");
-                if let GuardVerdict::Reject { reason } =
-                    self.guard.verify(query_text, matched_query, sim)
-                {
-                    if first_guard_rejection.is_none() {
-                        first_guard_rejection = Some(reason);
-                    }
+            for (arena_slot, sim) in candidates {
+                if rejected_slots.contains(&arena_slot) {
                     continue;
                 }
+                if self.is_slot_expired(arena_slot, now) {
+                    self.remove_arena_slot(arena_slot);
+                    self.stats.ttl_expirations += 1;
+                    expired_in_batch += 1;
+                    continue;
+                }
+
+                best_sim = Some(best_sim.map_or(sim, |prev| prev.max(sim)));
+                if sim < self.config.similarity_threshold {
+                    hit_below_threshold = true;
+                    break;
+                }
+
+                live_checked += 1;
+
+                let bypass = self
+                    .config
+                    .high_confidence_bypass_guard
+                    .is_some_and(|b| sim >= b);
+
+                if !bypass {
+                    let matched_query = self.arena[arena_slot]
+                        .as_ref()
+                        .map(|e| e.query_text.as_str())
+                        .unwrap_or("");
+                    if let GuardVerdict::Reject { reason } =
+                        self.guard.verify(query_text, matched_query, sim)
+                    {
+                        if first_guard_rejection.is_none() {
+                            first_guard_rejection = Some(reason);
+                        }
+                        rejected_slots.push(arena_slot);
+                        if live_checked >= probe_limit {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
+                winning_slot = Some((arena_slot, sim));
+                break;
             }
 
-            winning_slot = Some((arena_slot, sim));
-            break;
+            if winning_slot.is_some()
+                || hit_below_threshold
+                || live_checked >= probe_limit
+                || expired_in_batch == 0
+            {
+                break;
+            }
         }
 
         if let Some((slot, sim)) = winning_slot {
@@ -1422,6 +1473,10 @@ mod tests {
             SemanticCache::new(CacheConfig::new(4, 0, 0.9)).err(),
             Some(CacheError::Vector(VectorError::EmptyVector))
         ));
+        assert_eq!(
+            SemanticCache::new(CacheConfig::new(4, 3, 0.9).with_candidate_probe_k(0)).err(),
+            Some(CacheError::InvalidCandidateProbeK)
+        );
     }
 
     #[test]
@@ -1589,5 +1644,118 @@ mod tests {
             Err(CacheError::Vector(VectorError::ZeroMagnitudeVector))
         );
         assert_eq!(cache.stats().total_lookups, 0);
+    }
+
+    #[test]
+    fn test_cache_config_serde_defaults_candidate_probe_k() {
+        let cfg = CacheConfig::new(16, 8, 0.92);
+        let mut val = serde_json::to_value(&cfg).unwrap();
+        val.as_object_mut().unwrap().remove("candidate_probe_k");
+        let decoded: CacheConfig = serde_json::from_value(val).unwrap();
+        assert_eq!(decoded.candidate_probe_k, DEFAULT_CANDIDATE_PROBE_K);
+    }
+
+    #[test]
+    fn test_lookup_probes_past_more_than_five_guard_rejected_candidates() {
+        let scope = CacheScope::new("orders");
+
+        let seed_cache = |cfg: CacheConfig| {
+            let mut cache = SemanticCache::new(cfg).unwrap();
+            for i in 1..=6 {
+                let eps = (i as f32) * 0.005;
+                cache
+                    .insert(CacheInsert::new(
+                        scope.clone(),
+                        format!("Status of order #{}", 1000 + i),
+                        vec![1.0, eps, 0.0],
+                        format!("Wrong order {}", 1000 + i),
+                    ))
+                    .unwrap();
+            }
+            cache
+                .insert(CacheInsert::new(
+                    scope.clone(),
+                    "Status of order #9999",
+                    vec![0.96, 0.28, 0.0],
+                    "Order 9999 ready",
+                ))
+                .unwrap();
+            cache
+        };
+
+        let mut default_cache = seed_cache(CacheConfig::new(16, 3, 0.90));
+        let hit = default_cache
+            .lookup(&scope, "Check status of order #9999", &[1.0, 0.0, 0.0])
+            .unwrap();
+        assert_eq!(
+            hit.hit.as_ref().map(|h| h.completion.as_str()),
+            Some("Order 9999 ready")
+        );
+
+        let mut tight_cache = seed_cache(CacheConfig::new(16, 3, 0.90).with_candidate_probe_k(3));
+        let miss = tight_cache
+            .lookup(&scope, "Check status of order #9999", &[1.0, 0.0, 0.0])
+            .unwrap();
+        assert!(miss.hit.is_none());
+        assert_eq!(
+            miss.guard_rejected,
+            Some(GuardRejectionReason::NumericOrIdMismatch)
+        );
+    }
+
+    #[test]
+    fn test_lookup_reprobes_past_expired_entries_for_flat_and_hnsw() {
+        let scope = CacheScope::new("ttl-reprobe");
+        let backends = [
+            CacheIndexBackend::Flat,
+            CacheIndexBackend::Hnsw(HnswConfig::default()),
+        ];
+
+        for backend in backends {
+            let clock = Arc::new(ManualClock::new(1_000));
+            let cfg = CacheConfig::new(32, 3, 0.90)
+                .with_backend(backend)
+                .with_candidate_probe_k(3);
+            let mut cache = SemanticCache::new(cfg).unwrap().with_clock(clock.clone());
+
+            for i in 1..=10 {
+                let eps = (i as f32) * 0.005;
+                cache
+                    .insert(
+                        CacheInsert::new(
+                            scope.clone(),
+                            format!("Expired topic number {i}"),
+                            vec![1.0, eps, 0.0],
+                            format!("stale-{i}"),
+                        )
+                        .with_ttl(Duration::from_secs(10)),
+                    )
+                    .unwrap();
+            }
+
+            cache
+                .insert(
+                    CacheInsert::new(
+                        scope.clone(),
+                        "Live topic answer",
+                        vec![0.96, 0.28, 0.0],
+                        "live-answer",
+                    )
+                    .with_ttl(Duration::from_secs(120)),
+                )
+                .unwrap();
+
+            clock.advance(Duration::from_secs(20));
+
+            let res = cache
+                .lookup(&scope, "Fresh live topic query", &[1.0, 0.0, 0.0])
+                .unwrap();
+            assert_eq!(
+                res.hit.as_ref().map(|h| h.completion.as_str()),
+                Some("live-answer")
+            );
+            assert_eq!(cache.len(), 1);
+            assert_eq!(cache.stats().ttl_expirations, 10);
+        }
     }
 }
