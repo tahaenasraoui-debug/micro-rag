@@ -10,7 +10,7 @@ Zero external vector-database servers. Minimal core dependencies (`serde` and `t
 
 ---
 
-## Why `micro-rag`?
+## Why "micro-rag"?
 
 Most semantic caches treat caching as `cosine(q, cached) >= 0.92` inside one flat global list. In production that fails silently:
 
