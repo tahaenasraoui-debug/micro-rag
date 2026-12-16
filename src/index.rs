@@ -4,8 +4,13 @@ use crate::math::{
     validate_vector, Metric, VectorError,
 };
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
+
+thread_local! {
+    static QUERY_NORM_BUF: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DocumentRecord {
@@ -143,6 +148,7 @@ pub struct VectorIndex {
     id_to_slot: HashMap<String, usize>,
     live_count: usize,
     tombstone_count: usize,
+    auto_compact_tombstone_ratio: Option<f32>,
     hnsw: Option<HnswGraph>,
 }
 
@@ -165,8 +171,56 @@ impl VectorIndex {
             id_to_slot: HashMap::new(),
             live_count: 0,
             tombstone_count: 0,
+            auto_compact_tombstone_ratio: None,
             hnsw,
         })
+    }
+
+    /// Enables automatic compaction whenever `tombstones / total_slots >= ratio`.
+    /// `ratio` must be finite and within `(0.0, 1.0]`.
+    pub fn with_auto_compact_tombstone_ratio(mut self, ratio: f32) -> Result<Self, VectorError> {
+        self.set_auto_compact_tombstone_ratio(Some(ratio))?;
+        Ok(self)
+    }
+
+    /// Sets or disables automatic tombstone compaction (`Some(ratio)` in `(0.0, 1.0]`, or `None`).
+    /// Immediately compacts if current tombstones already meet or exceed `ratio`.
+    pub fn set_auto_compact_tombstone_ratio(
+        &mut self,
+        ratio: Option<f32>,
+    ) -> Result<(), VectorError> {
+        if let Some(r) = ratio {
+            if !r.is_finite() || r <= 0.0 || r > 1.0 {
+                return Err(VectorError::InvalidConfig(
+                    "auto_compact_tombstone_ratio must be finite and in (0.0, 1.0]",
+                ));
+            }
+        }
+        self.auto_compact_tombstone_ratio = ratio;
+        self.maybe_auto_compact();
+        Ok(())
+    }
+
+    pub fn auto_compact_tombstone_ratio(&self) -> Option<f32> {
+        self.auto_compact_tombstone_ratio
+    }
+
+    #[inline]
+    fn should_auto_compact(&self) -> bool {
+        let Some(threshold) = self.auto_compact_tombstone_ratio else {
+            return false;
+        };
+        if self.tombstone_count == 0 || self.slots.is_empty() {
+            return false;
+        }
+        (self.tombstone_count as f64 / self.slots.len() as f64) >= f64::from(threshold)
+    }
+
+    #[inline]
+    fn maybe_auto_compact(&mut self) {
+        if self.should_auto_compact() {
+            self.compact();
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -287,7 +341,9 @@ impl VectorIndex {
         self.slots.push(Some(record));
         self.live_count += 1;
 
-        if let Some(ref mut hnsw) = self.hnsw {
+        if self.should_auto_compact() {
+            self.compact();
+        } else if let Some(ref mut hnsw) = self.hnsw {
             let slab = if self.metric == Metric::Cosine {
                 &self.norm_slab
             } else {
@@ -320,6 +376,7 @@ impl VectorIndex {
         if self.slots[slot].take().is_some() {
             self.live_count -= 1;
             self.tombstone_count += 1;
+            self.maybe_auto_compact();
             true
         } else {
             false
@@ -384,28 +441,24 @@ impl VectorIndex {
             return Ok(Vec::new());
         }
 
-        let query_norm_buf: Vec<f32>;
-        let query_repr: &[f32] = if self.metric == Metric::Cosine {
-            query_norm_buf = query.to_vec();
-            let mut normalized = query_norm_buf;
-            l2_normalize(&mut normalized)?;
-            return Ok(self.search_with_normalized(normalized, k, &predicate));
-        } else {
-            query
-        };
-        Ok(self.search_prepared(query_repr, k, &predicate))
-    }
+        if self.metric == Metric::Cosine {
+            return QUERY_NORM_BUF.with(|cell| match cell.try_borrow_mut() {
+                Ok(mut buf) => {
+                    buf.clear();
+                    buf.extend_from_slice(query);
+                    l2_normalize(&mut buf)?;
+                    Ok(self.search_prepared(&buf, k, &predicate))
+                }
+                Err(_) => {
+                    // Re-entrant search invoked from inside `predicate`: fall back safely.
+                    let mut buf = query.to_vec();
+                    l2_normalize(&mut buf)?;
+                    Ok(self.search_prepared(&buf, k, &predicate))
+                }
+            });
+        }
 
-    fn search_with_normalized<F>(
-        &self,
-        normalized: Vec<f32>,
-        k: usize,
-        predicate: &F,
-    ) -> Vec<SearchResult>
-    where
-        F: Fn(&DocumentRecord) -> bool,
-    {
-        self.search_prepared(&normalized, k, predicate)
+        Ok(self.search_prepared(query, k, &predicate))
     }
 
     fn search_prepared<F>(&self, query_repr: &[f32], k: usize, predicate: &F) -> Vec<SearchResult>
@@ -639,5 +692,98 @@ mod tests {
             }),
             Err(VectorError::NonFiniteValue)
         );
+    }
+
+    #[test]
+    fn test_cosine_search_reuses_thread_local_norm_buffer_and_handles_reentrancy() {
+        let mut idx =
+            VectorIndex::new(4, Metric::Cosine, IndexType::Hnsw(HnswConfig::default())).unwrap();
+        idx.upsert_batch(sample_docs()).unwrap();
+
+        let query = vec![0.85, 0.15, 0.05, 0.0];
+        let first = idx.search(&query, 3).unwrap();
+        let (ptr1, cap1) = QUERY_NORM_BUF.with(|c| (c.borrow().as_ptr(), c.borrow().capacity()));
+        assert!(cap1 >= 4);
+
+        let second = idx.search(&query, 3).unwrap();
+        let (ptr2, cap2) = QUERY_NORM_BUF.with(|c| (c.borrow().as_ptr(), c.borrow().capacity()));
+        assert_eq!(first, second);
+        assert_eq!(ptr1, ptr2);
+        assert_eq!(cap1, cap2);
+
+        let reentered = RefCell::new(false);
+        let filtered = idx
+            .search_with_predicate(&query, 2, |doc| {
+                if !*reentered.borrow() {
+                    *reentered.borrow_mut() = true;
+                    let inner = idx.search(&query, 2).unwrap();
+                    assert_eq!(inner.len(), 2);
+                    assert!(inner.windows(2).all(|w| w[0].score >= w[1].score));
+                }
+                doc.id != "doc_cooking"
+            })
+            .unwrap();
+        assert!(*reentered.borrow());
+        assert_eq!(filtered.len(), 2);
+        assert!(filtered.windows(2).all(|w| w[0].score >= w[1].score));
+    }
+
+    #[test]
+    fn test_auto_compact_tombstone_ratio_on_updates_and_deletes() {
+        for bad in [0.0, -0.25, 1.01, f32::NAN, f32::INFINITY] {
+            let err = VectorIndex::new(4, Metric::Cosine, IndexType::Flat)
+                .unwrap()
+                .with_auto_compact_tombstone_ratio(bad)
+                .err();
+            assert!(matches!(err, Some(VectorError::InvalidConfig(_))));
+        }
+
+        let mut idx = VectorIndex::new(4, Metric::Cosine, IndexType::Hnsw(HnswConfig::default()))
+            .unwrap()
+            .with_auto_compact_tombstone_ratio(0.25)
+            .unwrap();
+        assert_eq!(idx.auto_compact_tombstone_ratio(), Some(0.25));
+        idx.upsert_batch(sample_docs()).unwrap();
+        assert_eq!(idx.len(), 4);
+
+        // 1st update: 1 / 5 = 0.20 < 0.25 -> no compaction yet
+        idx.upsert(DocumentRecord {
+            id: "doc_rust".into(),
+            vector: vec![0.0, 0.0, 0.1, 0.99],
+            text: "Updated rust v1".into(),
+            metadata: BTreeMap::from([("lang".into(), "rust".into())]),
+        })
+        .unwrap();
+        assert_eq!(idx.tombstone_count(), 1);
+        assert_eq!(idx.len(), 4);
+
+        // 2nd update: 2 / 6 = 0.333 >= 0.25 -> auto-compact triggers
+        idx.upsert(DocumentRecord {
+            id: "doc_rust".into(),
+            vector: vec![0.0, 0.0, 0.2, 0.98],
+            text: "Updated rust v2".into(),
+            metadata: BTreeMap::from([("lang".into(), "rust".into())]),
+        })
+        .unwrap();
+        assert_eq!(idx.tombstone_count(), 0);
+        assert_eq!(idx.len(), 4);
+        let hits = idx.search(&[0.0, 0.0, 0.2, 0.98], 1).unwrap();
+        assert_eq!(hits[0].id, "doc_rust");
+        assert_eq!(hits[0].text, "Updated rust v2");
+
+        // Delete: 1 / 4 = 0.25 >= 0.25 -> auto-compact triggers
+        assert!(idx.delete("doc_cooking"));
+        assert_eq!(idx.tombstone_count(), 0);
+        assert_eq!(idx.len(), 3);
+        assert!(idx.get("doc_cooking").is_none());
+
+        // Disabling and then retroactively enabling compacts immediately when above threshold
+        idx.set_auto_compact_tombstone_ratio(None).unwrap();
+        assert_eq!(idx.auto_compact_tombstone_ratio(), None);
+        assert!(idx.delete("doc_math")); // 1 / 3 = 0.333
+        assert_eq!(idx.tombstone_count(), 1);
+        idx.set_auto_compact_tombstone_ratio(Some(0.25)).unwrap();
+        assert_eq!(idx.tombstone_count(), 0);
+        assert_eq!(idx.len(), 2);
     }
 }

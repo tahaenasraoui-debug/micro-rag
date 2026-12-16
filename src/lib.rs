@@ -431,6 +431,11 @@ impl MicroRagEngine {
         self
     }
 
+    pub fn with_auto_compact_tombstone_ratio(mut self, ratio: f32) -> Result<Self, VectorError> {
+        self.index.set_auto_compact_tombstone_ratio(Some(ratio))?;
+        Ok(self)
+    }
+
     pub fn index(&self) -> &VectorIndex {
         &self.index
     }
