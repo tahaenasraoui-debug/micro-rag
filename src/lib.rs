@@ -385,6 +385,7 @@ pub struct MicroRagEngine {
     cache: SemanticCache,
     wal: Option<WalStorage>,
     last_replay: Option<ReplayReport>,
+    index_mutation_seq: u64,
 }
 
 impl MicroRagEngine {
@@ -418,6 +419,7 @@ impl MicroRagEngine {
             cache,
             wal,
             last_replay,
+            index_mutation_seq: 0,
         })
     }
 
@@ -465,6 +467,7 @@ impl MicroRagEngine {
             wal.append_upsert(&record)?;
         }
         let existed = self.index.upsert(record)?;
+        self.index_mutation_seq = self.index_mutation_seq.wrapping_add(1);
         if existed {
             let tag = format!("doc:{doc_id}");
             let invalidated = self.cache.invalidate_tag(&tag);
@@ -494,6 +497,7 @@ impl MicroRagEngine {
     pub fn delete(&mut self, id: &str) -> Result<bool, StorageError> {
         let deleted = self.index.delete(id);
         if deleted {
+            self.index_mutation_seq = self.index_mutation_seq.wrapping_add(1);
             let tag = format!("doc:{id}");
             let invalidated = self.cache.invalidate_tag(&tag);
             if let Some(ref mut wal) = self.wal {
@@ -516,6 +520,45 @@ impl MicroRagEngine {
         self.index.search_filtered(query, top_k, filter)
     }
 
+    fn effective_query_scope(
+        scope: &CacheScope,
+        top_k: usize,
+        filter: &SearchFilter,
+    ) -> CacheScope {
+        scope
+            .clone()
+            .with_param("_top_k", top_k.to_string())
+            .with_param("_filter", filter.canonical_key())
+    }
+
+    fn store_generated_response<E>(
+        &mut self,
+        effective_scope: CacheScope,
+        query_text: &str,
+        query_embedding: &[f32],
+        context: &[SearchResult],
+        mut generated: ComputeResult,
+    ) -> Result<String, EngineError<E>> {
+        for doc in context {
+            generated.tags.push(format!("doc:{}", doc.id));
+        }
+        let entry_id = self.cache.insert(CacheInsert {
+            scope: effective_scope,
+            query_text: query_text.to_string(),
+            query_embedding: query_embedding.to_vec(),
+            completion: generated.completion.clone(),
+            tags: generated.tags,
+            ttl: generated.ttl,
+            usage: generated.usage,
+        })?;
+        if let Some(ref mut wal) = self.wal {
+            if let Some(persisted) = self.cache.get_persisted(entry_id) {
+                wal.append_cache_put(&persisted)?;
+            }
+        }
+        Ok(generated.completion)
+    }
+
     /// Executes layered L1 -> L2 -> L3 cache check under an effective scope binding `top_k` and
     /// `filter`, calling `generate(&context)` on miss and tagging cached results with `"doc:<id>"`.
     pub fn query_with<E, F>(
@@ -530,10 +573,7 @@ impl MicroRagEngine {
     where
         F: FnOnce(&[SearchResult]) -> Result<ComputeResult, E>,
     {
-        let effective_scope = scope
-            .clone()
-            .with_param("_top_k", top_k.to_string())
-            .with_param("_filter", filter.canonical_key());
+        let effective_scope = Self::effective_query_scope(scope, top_k, filter);
 
         let lookup = self
             .cache
@@ -543,33 +583,25 @@ impl MicroRagEngine {
         }
 
         let context = self.index.search_filtered(query_embedding, top_k, filter)?;
-        let mut generated = generate(&context).map_err(EngineError::Compute)?;
+        let generated = generate(&context).map_err(EngineError::Compute)?;
         let should_cache =
             generated.cacheable && (!context.is_empty() || generated.cache_when_empty);
 
-        if should_cache {
-            for doc in &context {
-                generated.tags.push(format!("doc:{}", doc.id));
-            }
-            let entry_id = self.cache.insert(CacheInsert {
-                scope: effective_scope,
-                query_text: query_text.to_string(),
-                query_embedding: query_embedding.to_vec(),
-                completion: generated.completion.clone(),
-                tags: generated.tags,
-                ttl: generated.ttl,
-                usage: generated.usage,
-            })?;
-            if let Some(ref mut wal) = self.wal {
-                if let Some(persisted) = self.cache.get_persisted(entry_id) {
-                    wal.append_cache_put(&persisted)?;
-                }
-            }
-        }
+        let completion = if should_cache {
+            self.store_generated_response(
+                effective_scope,
+                query_text,
+                query_embedding,
+                &context,
+                generated,
+            )?
+        } else {
+            generated.completion
+        };
 
         Ok(RagResponse::Retrieved {
             context,
-            completion: generated.completion,
+            completion,
             cached: should_cache,
             best_similarity: lookup.best_similarity,
             guard_rejected: lookup.guard_rejected,
@@ -583,6 +615,118 @@ impl MicroRagEngine {
             wal.compact(Some(&self.index), Some(&self.cache))?;
         }
         Ok(())
+    }
+}
+
+/// Thread-safe `&self` wrapper around [`MicroRagEngine`].
+/// Releases the internal mutex while `generate` callbacks execute in [`Self::query_with`]
+/// and skips caching if the underlying index mutated during generation.
+pub struct ConcurrentMicroRagEngine {
+    inner: Mutex<MicroRagEngine>,
+}
+
+impl ConcurrentMicroRagEngine {
+    pub fn new(engine: MicroRagEngine) -> Self {
+        Self {
+            inner: Mutex::new(engine),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, MicroRagEngine> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn ingest(&self, record: DocumentRecord) -> Result<bool, StorageError> {
+        self.lock().ingest(record)
+    }
+
+    pub fn ingest_batch(&self, records: Vec<DocumentRecord>) -> Result<usize, StorageError> {
+        self.lock().ingest_batch(records)
+    }
+
+    pub fn delete(&self, id: &str) -> Result<bool, StorageError> {
+        self.lock().delete(id)
+    }
+
+    pub fn retrieve(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        filter: &SearchFilter,
+    ) -> Result<Vec<SearchResult>, VectorError> {
+        self.lock().retrieve(query, top_k, filter)
+    }
+
+    pub fn query_with<E, F>(
+        &self,
+        scope: &CacheScope,
+        query_text: &str,
+        query_embedding: &[f32],
+        top_k: usize,
+        filter: &SearchFilter,
+        generate: F,
+    ) -> Result<RagResponse, EngineError<E>>
+    where
+        F: FnOnce(&[SearchResult]) -> Result<ComputeResult, E>,
+    {
+        let effective_scope = MicroRagEngine::effective_query_scope(scope, top_k, filter);
+
+        let (lookup, context, mutation_seq) = {
+            let mut engine = self.lock();
+            let lookup = engine
+                .cache
+                .lookup(&effective_scope, query_text, query_embedding)?;
+            if let Some(hit) = lookup.hit {
+                return Ok(RagResponse::CacheHit(hit));
+            }
+            let context = engine
+                .index
+                .search_filtered(query_embedding, top_k, filter)?;
+            let mutation_seq = engine.index_mutation_seq;
+            (lookup, context, mutation_seq)
+        };
+
+        // Run generate outside the mutex so slow LLM calls do not block other callers.
+        let generated = generate(&context).map_err(EngineError::Compute)?;
+        let should_cache =
+            generated.cacheable && (!context.is_empty() || generated.cache_when_empty);
+
+        let (completion, cached) = if should_cache {
+            let mut engine = self.lock();
+            if engine.index_mutation_seq == mutation_seq {
+                let completion = engine.store_generated_response(
+                    effective_scope,
+                    query_text,
+                    query_embedding,
+                    &context,
+                    generated,
+                )?;
+                (completion, true)
+            } else {
+                // Skip caching if the index changed mid-generation to prevent stale answers.
+                (generated.completion, false)
+            }
+        } else {
+            (generated.completion, false)
+        };
+
+        Ok(RagResponse::Retrieved {
+            context,
+            completion,
+            cached,
+            best_similarity: lookup.best_similarity,
+            guard_rejected: lookup.guard_rejected,
+        })
+    }
+
+    pub fn compact(&self) -> Result<(), StorageError> {
+        self.lock().compact()
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        self.lock().stats()
     }
 }
 
@@ -815,5 +959,228 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(hit, CacheOutcome::Hit(_)));
+    }
+
+    #[test]
+    fn test_concurrent_micro_rag_releases_lock_during_generate_and_caches() {
+        let engine = Arc::new(ConcurrentMicroRagEngine::new(
+            MicroRagEngine::new(
+                3,
+                Metric::Cosine,
+                IndexType::Hnsw(HnswConfig::default()),
+                CacheConfig::new(16, 3, 0.92),
+                None,
+                WalOptions::default(),
+            )
+            .unwrap(),
+        ));
+        engine
+            .ingest(DocumentRecord {
+                id: "doc-1".into(),
+                vector: vec![0.98, 0.15, 0.0],
+                text: "v1 answer".into(),
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+
+        let scope = CacheScope::new("kb");
+        let resp = engine
+            .query_with::<&'static str, _>(
+                &scope,
+                "What is the policy?",
+                &[0.97, 0.17, 0.0],
+                2,
+                &SearchFilter::None,
+                |ctx| {
+                    // Would deadlock if the mutex were held across generate().
+                    let stats = engine.stats();
+                    assert_eq!(stats.misses, 1);
+                    let retrieved = engine
+                        .retrieve(&[0.97, 0.17, 0.0], 1, &SearchFilter::None)
+                        .unwrap();
+                    assert_eq!(retrieved.len(), 1);
+                    Ok(ComputeResult::new(format!("Ans: {}", ctx[0].text)))
+                },
+            )
+            .unwrap();
+
+        assert!(matches!(
+            resp,
+            RagResponse::Retrieved {
+                cached: true,
+                ref completion,
+                ..
+            } if completion == "Ans: v1 answer"
+        ));
+
+        let hit = engine
+            .query_with::<&'static str, _>(
+                &scope,
+                "What is the policy?",
+                &[0.97, 0.17, 0.0],
+                2,
+                &SearchFilter::None,
+                |_| panic!("generate must not run on cache hit"),
+            )
+            .unwrap();
+        assert!(matches!(hit, RagResponse::CacheHit(_)));
+    }
+
+    #[test]
+    fn test_concurrent_micro_rag_skips_stale_cache_write_on_concurrent_mutation() {
+        let engine = Arc::new(ConcurrentMicroRagEngine::new(
+            MicroRagEngine::new(
+                3,
+                Metric::Cosine,
+                IndexType::Hnsw(HnswConfig::default()),
+                CacheConfig::new(16, 3, 0.92),
+                None,
+                WalOptions::default(),
+            )
+            .unwrap(),
+        ));
+        engine
+            .ingest(DocumentRecord {
+                id: "doc-1".into(),
+                vector: vec![0.98, 0.15, 0.0],
+                text: "v1 answer".into(),
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+
+        let scope = CacheScope::new("kb");
+        let stale = engine
+            .query_with::<&'static str, _>(
+                &scope,
+                "What is the policy?",
+                &[0.97, 0.17, 0.0],
+                2,
+                &SearchFilter::None,
+                |ctx| {
+                    assert_eq!(ctx[0].text, "v1 answer");
+                    // Simulate concurrent document update while generate() is in flight.
+                    engine
+                        .ingest(DocumentRecord {
+                            id: "doc-1".into(),
+                            vector: vec![0.98, 0.15, 0.0],
+                            text: "v2 answer".into(),
+                            metadata: BTreeMap::new(),
+                        })
+                        .unwrap();
+                    Ok(ComputeResult::new(format!("Ans: {}", ctx[0].text)))
+                },
+            )
+            .unwrap();
+
+        assert!(matches!(
+            stale,
+            RagResponse::Retrieved {
+                cached: false,
+                ref completion,
+                ..
+            } if completion == "Ans: v1 answer"
+        ));
+
+        let fresh = engine
+            .query_with::<&'static str, _>(
+                &scope,
+                "What is the policy?",
+                &[0.97, 0.17, 0.0],
+                2,
+                &SearchFilter::None,
+                |ctx| Ok(ComputeResult::new(format!("Ans: {}", ctx[0].text))),
+            )
+            .unwrap();
+        assert!(matches!(
+            fresh,
+            RagResponse::Retrieved {
+                cached: true,
+                ref completion,
+                ..
+            } if completion == "Ans: v2 answer"
+        ));
+
+        let cached_hit = engine
+            .query_with::<&'static str, _>(
+                &scope,
+                "What is the policy?",
+                &[0.97, 0.17, 0.0],
+                2,
+                &SearchFilter::None,
+                |_| panic!("generate must not run on cache hit"),
+            )
+            .unwrap();
+        assert!(matches!(
+            cached_hit,
+            RagResponse::CacheHit(hit) if hit.completion == "Ans: v2 answer"
+        ));
+    }
+
+    #[test]
+    fn test_concurrent_micro_rag_multi_threaded_queries() {
+        let engine = Arc::new(ConcurrentMicroRagEngine::new(
+            MicroRagEngine::new(
+                3,
+                Metric::Cosine,
+                IndexType::Hnsw(HnswConfig::default()),
+                CacheConfig::new(64, 3, 0.92),
+                None,
+                WalOptions::default(),
+            )
+            .unwrap(),
+        ));
+        engine
+            .ingest_batch(vec![
+                DocumentRecord {
+                    id: "doc-a".into(),
+                    vector: vec![1.0, 0.0, 0.0],
+                    text: "alpha".into(),
+                    metadata: BTreeMap::new(),
+                },
+                DocumentRecord {
+                    id: "doc-b".into(),
+                    vector: vec![0.0, 1.0, 0.0],
+                    text: "beta".into(),
+                    metadata: BTreeMap::new(),
+                },
+            ])
+            .unwrap();
+
+        let handles: Vec<_> = (0..4)
+            .map(|tid| {
+                let engine = Arc::clone(&engine);
+                std::thread::spawn(move || {
+                    let scope = CacheScope::new(format!("t_{}", tid % 2));
+                    for step in 0..10 {
+                        let q_vec = if (step + tid) % 2 == 0 {
+                            [0.99, 0.1, 0.0]
+                        } else {
+                            [0.1, 0.99, 0.0]
+                        };
+                        let ctx = engine.retrieve(&q_vec, 1, &SearchFilter::None).unwrap();
+                        assert_eq!(ctx.len(), 1);
+                        let resp = engine
+                            .query_with::<std::convert::Infallible, _>(
+                                &scope,
+                                &format!("q_{}", step % 3),
+                                &q_vec,
+                                1,
+                                &SearchFilter::None,
+                                |c| Ok(ComputeResult::new(format!("res: {}", c[0].text))),
+                            )
+                            .unwrap();
+                        assert!(matches!(
+                            resp,
+                            RagResponse::CacheHit(_) | RagResponse::Retrieved { .. }
+                        ));
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(engine.stats().total_lookups, 40);
     }
 }
