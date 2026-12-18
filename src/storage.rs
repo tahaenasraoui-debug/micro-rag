@@ -15,8 +15,8 @@ const WAL_VERSION: u16 = 2;
 
 static COMPACT_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const fn build_crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn build_crc32_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut crc = i as u32;
@@ -29,21 +29,44 @@ const fn build_crc32_table() -> [u32; 256] {
             };
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut t = 1;
+    while t < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-static CRC32_TABLE: [u32; 256] = build_crc32_table();
+static CRC32_TABLES: [[u32; 256]; 8] = build_crc32_tables();
 
-/// Table-driven IEEE 802.3 CRC32 checksum over raw bytes.
+/// Slicing-by-8 IEEE 802.3 CRC32 checksum over raw bytes.
 #[inline]
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in bytes {
-        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][(hi >> 24) as usize];
+    }
+    for &b in rem {
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLES[0][idx];
     }
     !crc
 }
@@ -137,15 +160,14 @@ pub enum WalOperation {
     CacheClear,
 }
 
-struct BinEncoder {
-    buf: Vec<u8>,
+struct BinEncoder<'a> {
+    buf: &'a mut Vec<u8>,
 }
 
-impl BinEncoder {
-    fn new() -> Self {
-        Self {
-            buf: Vec::with_capacity(256),
-        }
+impl<'a> BinEncoder<'a> {
+    fn new(buf: &'a mut Vec<u8>) -> Self {
+        buf.clear();
+        Self { buf }
     }
 
     fn u8(&mut self, v: u8) {
@@ -168,6 +190,7 @@ impl BinEncoder {
 
     fn f32_slice(&mut self, slice: &[f32]) {
         self.u32(slice.len() as u32);
+        self.buf.reserve(slice.len() * 4);
         for &val in slice {
             self.buf.extend_from_slice(&val.to_le_bytes());
         }
@@ -341,22 +364,48 @@ impl<'a> BinDecoder<'a> {
     }
 }
 
-impl WalOperation {
-    fn encode(&self) -> Vec<u8> {
-        let mut enc = BinEncoder::new();
+enum WalOperationRef<'a> {
+    UpsertDoc(&'a DocumentRecord),
+    DeleteDoc(&'a str),
+    CachePut(&'a PersistedCacheEntry),
+    CacheDelete(u64),
+    CacheInvalidateTag(&'a str),
+    CacheInvalidateScope(&'a CacheScope),
+    CacheClear,
+}
+
+impl<'a> From<&'a WalOperation> for WalOperationRef<'a> {
+    fn from(op: &'a WalOperation) -> Self {
+        match op {
+            WalOperation::UpsertDoc(doc) => WalOperationRef::UpsertDoc(doc),
+            WalOperation::DeleteDoc(id) => WalOperationRef::DeleteDoc(id),
+            WalOperation::CachePut(entry) => WalOperationRef::CachePut(entry),
+            WalOperation::CacheDelete(id) => WalOperationRef::CacheDelete(*id),
+            WalOperation::CacheInvalidateTag(tag) => WalOperationRef::CacheInvalidateTag(tag),
+            WalOperation::CacheInvalidateScope(scope) => {
+                WalOperationRef::CacheInvalidateScope(scope)
+            }
+            WalOperation::CacheClear => WalOperationRef::CacheClear,
+        }
+    }
+}
+
+impl WalOperationRef<'_> {
+    fn encode_into(&self, buf: &mut Vec<u8>) {
+        let mut enc = BinEncoder::new(buf);
         match self {
-            WalOperation::UpsertDoc(doc) => {
+            WalOperationRef::UpsertDoc(doc) => {
                 enc.u8(1);
                 enc.str(&doc.id);
                 enc.f32_slice(&doc.vector);
                 enc.str(&doc.text);
                 enc.btreemap(&doc.metadata);
             }
-            WalOperation::DeleteDoc(id) => {
+            WalOperationRef::DeleteDoc(id) => {
                 enc.u8(2);
                 enc.str(id);
             }
-            WalOperation::CachePut(entry) => {
+            WalOperationRef::CachePut(entry) => {
                 enc.u8(3);
                 enc.u64(entry.entry_id);
                 enc.scope(&entry.scope);
@@ -369,25 +418,26 @@ impl WalOperation {
                 enc.opt_u64(entry.expires_at_ms);
                 enc.u64(entry.hits);
             }
-            WalOperation::CacheDelete(id) => {
+            WalOperationRef::CacheDelete(id) => {
                 enc.u8(4);
                 enc.u64(*id);
             }
-            WalOperation::CacheInvalidateTag(tag) => {
+            WalOperationRef::CacheInvalidateTag(tag) => {
                 enc.u8(5);
                 enc.str(tag);
             }
-            WalOperation::CacheInvalidateScope(scope) => {
+            WalOperationRef::CacheInvalidateScope(scope) => {
                 enc.u8(6);
                 enc.scope(scope);
             }
-            WalOperation::CacheClear => {
+            WalOperationRef::CacheClear => {
                 enc.u8(7);
             }
         }
-        enc.buf
     }
+}
 
+impl WalOperation {
     fn decode(bytes: &[u8], offset: u64) -> Result<Self, StorageError> {
         let mut dec = BinDecoder::new(bytes, offset);
         let tag = dec.u8()?;
@@ -503,22 +553,37 @@ fn decode_header(hdr: &[u8; 16]) -> Result<(usize, Metric), StorageError> {
     Ok((dim, metric))
 }
 
-fn write_frame<W: Write>(writer: &mut W, op: &WalOperation) -> Result<(), StorageError> {
-    let payload = op.encode();
+fn write_frame_with_buf<W: Write>(
+    writer: &mut W,
+    op: WalOperationRef<'_>,
+    payload: &mut Vec<u8>,
+) -> Result<(), StorageError> {
+    op.encode_into(payload);
     if payload.len() > MAX_FRAME_BYTES {
         return Err(StorageError::CorruptFrame {
             offset: 0,
             reason: format!("frame payload {} exceeds MAX_FRAME_BYTES", payload.len()),
         });
     }
-    let crc = crc32_ieee(&payload);
-    writer.write_all(&(payload.len() as u32).to_le_bytes())?;
-    writer.write_all(&crc.to_le_bytes())?;
-    writer.write_all(&payload)?;
+    let crc = crc32_ieee(payload);
+    let len_bytes = (payload.len() as u32).to_le_bytes();
+    let crc_bytes = crc.to_le_bytes();
+    let hdr = [
+        len_bytes[0],
+        len_bytes[1],
+        len_bytes[2],
+        len_bytes[3],
+        crc_bytes[0],
+        crc_bytes[1],
+        crc_bytes[2],
+        crc_bytes[3],
+    ];
+    writer.write_all(&hdr)?;
+    writer.write_all(payload)?;
     Ok(())
 }
 
-/// Crash-safe Binary WAL v2 (`MRAGWAL2`) with table-driven CRC32 over raw on-disk payload
+/// Crash-safe Binary WAL v2 (`MRAGWAL2`) with slicing-by-8 CRC32 over raw on-disk payload
 /// bytes, advisory `.lock`, torn-tail recovery, configurable `SyncPolicy`, and Windows-safe
 /// atomic compaction.
 pub struct WalStorage {
@@ -527,6 +592,7 @@ pub struct WalStorage {
     metric: Metric,
     options: WalOptions,
     writer: Option<BufWriter<File>>,
+    encode_buf: Vec<u8>,
     pending_unsynced: usize,
     _lock: WalLock,
 }
@@ -609,6 +675,7 @@ impl WalStorage {
             metric,
             options,
             writer: Some(writer),
+            encode_buf: Vec::with_capacity(256),
             pending_unsynced: 0,
             _lock: lock,
         })
@@ -627,12 +694,12 @@ impl WalStorage {
         &self.path
     }
 
-    pub fn append(&mut self, op: &WalOperation) -> Result<(), StorageError> {
+    fn append_ref(&mut self, op: WalOperationRef<'_>) -> Result<(), StorageError> {
         if self.writer.is_none() {
             self.writer = Some(Self::open_append_writer(&self.path)?);
         }
         let writer = self.writer.as_mut().expect("writer initialized");
-        write_frame(writer, op)?;
+        write_frame_with_buf(writer, op, &mut self.encode_buf)?;
         writer.flush()?;
         self.pending_unsynced += 1;
 
@@ -650,16 +717,20 @@ impl WalStorage {
         Ok(())
     }
 
+    pub fn append(&mut self, op: &WalOperation) -> Result<(), StorageError> {
+        self.append_ref(op.into())
+    }
+
     pub fn append_upsert(&mut self, record: &DocumentRecord) -> Result<(), StorageError> {
-        self.append(&WalOperation::UpsertDoc(record.clone()))
+        self.append_ref(WalOperationRef::UpsertDoc(record))
     }
 
     pub fn append_delete_doc(&mut self, id: &str) -> Result<(), StorageError> {
-        self.append(&WalOperation::DeleteDoc(id.to_string()))
+        self.append_ref(WalOperationRef::DeleteDoc(id))
     }
 
     pub fn append_cache_put(&mut self, entry: &PersistedCacheEntry) -> Result<(), StorageError> {
-        self.append(&WalOperation::CachePut(entry.clone()))
+        self.append_ref(WalOperationRef::CachePut(entry))
     }
 
     pub fn sync(&mut self) -> Result<(), StorageError> {
@@ -706,6 +777,7 @@ impl WalStorage {
         let mut reader = BufReader::new(file);
         let mut offset = WAL_HEADER_LEN;
         let mut report = ReplayReport::default();
+        let mut payload = Vec::new();
 
         while offset < file_len {
             let remaining = file_len - offset;
@@ -752,7 +824,7 @@ impl WalStorage {
                 });
             }
 
-            let mut payload = vec![0u8; payload_len];
+            payload.resize(payload_len, 0);
             reader.read_exact(&mut payload)?;
             let next_offset = offset + 8 + payload_len as u64;
             let is_eof = next_offset == file_len;
@@ -867,15 +939,23 @@ impl WalStorage {
 
             if let Some(idx) = index {
                 for doc in idx.documents() {
-                    write_frame(&mut tmp_writer, &WalOperation::UpsertDoc(doc.clone()))?;
+                    write_frame_with_buf(
+                        &mut tmp_writer,
+                        WalOperationRef::UpsertDoc(doc),
+                        &mut self.encode_buf,
+                    )?;
                 }
             }
             if let Some(c) = cache {
                 // Export oldest -> newest so replaying in order preserves MRU ordering!
                 let mut entries = c.export_live_entries();
                 entries.reverse();
-                for entry in entries {
-                    write_frame(&mut tmp_writer, &WalOperation::CachePut(entry))?;
+                for entry in &entries {
+                    write_frame_with_buf(
+                        &mut tmp_writer,
+                        WalOperationRef::CachePut(entry),
+                        &mut self.encode_buf,
+                    )?;
                 }
             }
 
@@ -939,6 +1019,7 @@ impl WalStorage {
         let mut cache_invalidations = 0;
         let mut has_torn_tail = false;
         let mut first_corrupt_offset = None;
+        let mut payload = Vec::new();
 
         while offset < file_bytes {
             let remaining = file_bytes - offset;
@@ -966,7 +1047,7 @@ impl WalStorage {
                 break;
             }
 
-            let mut payload = vec![0u8; payload_len];
+            payload.resize(payload_len, 0);
             reader.read_exact(&mut payload)?;
             let next_offset = offset + 8 + payload_len as u64;
             let is_eof = next_offset == file_bytes;
@@ -1190,6 +1271,91 @@ mod tests {
             WalStorage::open(&path, 8, Metric::Cosine).err(),
             Some(StorageError::HeaderMismatch { .. })
         ));
+        cleanup_wal(&path);
+    }
+
+    fn crc32_ieee_reference(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn test_crc32_ieee_slicing_by_8_matches_reference_across_lengths_and_alignments() {
+        assert_eq!(crc32_ieee(b""), 0x0000_0000);
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+
+        let mut data = Vec::with_capacity(4096 + 8);
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..(4096 + 8) {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            data.push((state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8);
+        }
+
+        for align in 0..8 {
+            for len in 0..=65 {
+                let slice = &data[align..align + len];
+                assert_eq!(
+                    crc32_ieee(slice),
+                    crc32_ieee_reference(slice),
+                    "mismatch at align={align}, len={len}"
+                );
+            }
+        }
+
+        for len in [127usize, 128, 129, 1024, 4096] {
+            let slice = &data[..len];
+            assert_eq!(crc32_ieee(slice), crc32_ieee_reference(slice));
+        }
+    }
+
+    #[test]
+    fn test_wal_append_reuses_encode_buffer_across_frames() {
+        let path = temp_wal_path("reuse_encode_buf");
+        {
+            let mut wal = WalStorage::open(&path, 64, Metric::Cosine).unwrap();
+            let doc1 = DocumentRecord {
+                id: "doc-1".into(),
+                vector: vec![0.125; 64],
+                text: "first document payload".into(),
+                metadata: BTreeMap::from([("env".into(), "prod".into())]),
+            };
+            wal.append_upsert(&doc1).unwrap();
+            let ptr1 = wal.encode_buf.as_ptr();
+            let cap1 = wal.encode_buf.capacity();
+            assert!(cap1 >= 256);
+
+            let doc2 = DocumentRecord {
+                id: "doc-2".into(),
+                vector: vec![0.25; 64],
+                text: "second doc".into(),
+                metadata: BTreeMap::new(),
+            };
+            wal.append_upsert(&doc2).unwrap();
+            assert_eq!(wal.encode_buf.as_ptr(), ptr1);
+            assert_eq!(wal.encode_buf.capacity(), cap1);
+
+            wal.append_delete_doc("doc-1").unwrap();
+            assert_eq!(wal.encode_buf.as_ptr(), ptr1);
+            assert_eq!(wal.encode_buf.capacity(), cap1);
+        }
+
+        let mut idx = VectorIndex::new(64, Metric::Cosine, IndexType::Flat).unwrap();
+        let mut wal = WalStorage::open(&path, 64, Metric::Cosine).unwrap();
+        let rep = wal.replay_into(&mut idx).unwrap();
+        assert_eq!(rep.frames_replayed, 3);
+        assert_eq!(idx.len(), 1);
+        assert!(idx.get("doc-1").is_none());
+        assert_eq!(idx.get("doc-2").unwrap().text, "second doc");
+        drop(wal);
         cleanup_wal(&path);
     }
 }
