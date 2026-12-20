@@ -837,6 +837,8 @@ pub struct SemanticCache {
     exact_map: HashMap<(CacheScope, String), usize>,
     scopes: HashMap<CacheScope, ScopeVecStore>,
     tag_index: HashMap<String, HashSet<usize>>,
+    unit_query_buf: Vec<f32>,
+    rejected_slots_buf: Vec<usize>,
     stats: CacheStats,
 }
 
@@ -844,6 +846,7 @@ impl SemanticCache {
     pub fn new(config: CacheConfig) -> Result<Self, CacheError> {
         config.validate()?;
         let cap = config.capacity;
+        let dim = config.dim;
         Ok(Self {
             config,
             guard: Arc::new(HeuristicSafetyGuard::default()),
@@ -858,6 +861,8 @@ impl SemanticCache {
             exact_map: HashMap::new(),
             scopes: HashMap::new(),
             tag_index: HashMap::new(),
+            unit_query_buf: Vec::with_capacity(dim),
+            rejected_slots_buf: Vec::new(),
             stats: CacheStats::default(),
         })
     }
@@ -948,10 +953,6 @@ impl SemanticCache {
 
         self.stats.total_lookups += 1;
 
-        let mut unit_query = embedding.to_vec();
-        l2_normalize(&mut unit_query)?;
-
-        let now = self.clock.now_ms();
         if !self.scopes.contains_key(scope) {
             self.stats.misses += 1;
             return Ok(CacheLookup {
@@ -961,15 +962,20 @@ impl SemanticCache {
             });
         }
 
+        self.unit_query_buf.clear();
+        self.unit_query_buf.extend_from_slice(embedding);
+        l2_normalize(&mut self.unit_query_buf)?;
+
+        let now = self.clock.now_ms();
         let probe_limit = self.config.candidate_probe_k;
         let mut best_sim: Option<f32> = None;
         let mut first_guard_rejection: Option<GuardRejectionReason> = None;
         let mut winning_slot: Option<(usize, f32)> = None;
-        let mut rejected_slots: Vec<usize> = Vec::new();
+        self.rejected_slots_buf.clear();
         let mut live_checked = 0usize;
 
         while let Some(store) = self.scopes.get(scope) {
-            let candidates = store.search_top_k(&unit_query, probe_limit);
+            let candidates = store.search_top_k(&self.unit_query_buf, probe_limit);
             if candidates.is_empty() {
                 break;
             }
@@ -978,7 +984,7 @@ impl SemanticCache {
             let mut hit_below_threshold = false;
 
             for (arena_slot, sim) in candidates {
-                if rejected_slots.contains(&arena_slot) {
+                if self.rejected_slots_buf.contains(&arena_slot) {
                     continue;
                 }
                 if self.is_slot_expired(arena_slot, now) {
@@ -1012,7 +1018,7 @@ impl SemanticCache {
                         if first_guard_rejection.is_none() {
                             first_guard_rejection = Some(reason);
                         }
-                        rejected_slots.push(arena_slot);
+                        self.rejected_slots_buf.push(arena_slot);
                         if live_checked >= probe_limit {
                             break;
                         }
@@ -1757,5 +1763,46 @@ mod tests {
             assert_eq!(cache.len(), 1);
             assert_eq!(cache.stats().ttl_expirations, 10);
         }
+    }
+
+    #[test]
+    fn test_lookup_reuses_query_norm_buffer_and_skips_norm_on_missing_scope() {
+        let mut cache = SemanticCache::new(CacheConfig::new(8, 3, 0.90)).unwrap();
+        let present = CacheScope::new("present");
+        let missing = CacheScope::new("missing");
+
+        // Missing scope must return early without populating unit_query_buf.
+        let miss = cache.lookup(&missing, "hello", &[1.0, 0.0, 0.0]).unwrap();
+        assert!(miss.hit.is_none());
+        assert!(cache.unit_query_buf.is_empty());
+        assert_eq!(cache.stats().total_lookups, 1);
+        assert_eq!(cache.stats().misses, 1);
+
+        cache
+            .insert(CacheInsert::new(
+                present.clone(),
+                "How does Rust manage memory?",
+                vec![0.98, 0.15, 0.05],
+                "Ownership and borrowing.",
+            ))
+            .unwrap();
+
+        let ptr0 = cache.unit_query_buf.as_ptr();
+        let cap0 = cache.unit_query_buf.capacity();
+        assert!(cap0 >= 3);
+
+        let r1 = cache
+            .lookup(&present, "Rust memory model", &[0.97, 0.18, 0.06])
+            .unwrap();
+        assert!(r1.hit.is_some());
+        assert_eq!(cache.unit_query_buf.as_ptr(), ptr0);
+        assert_eq!(cache.unit_query_buf.capacity(), cap0);
+
+        let r2 = cache
+            .lookup(&present, "How Rust owns memory", &[0.96, 0.20, 0.05])
+            .unwrap();
+        assert!(r2.hit.is_some());
+        assert_eq!(cache.unit_query_buf.as_ptr(), ptr0);
+        assert_eq!(cache.unit_query_buf.capacity(), cap0);
     }
 }
