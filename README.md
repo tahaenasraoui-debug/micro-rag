@@ -103,15 +103,23 @@ You can also evaluate your own real embeddings (e.g. from `fastembed`, OpenAI, o
 cargo run --release -- eval --dataset ./my_pairs.jsonl
 ```
 
+Each line is one JSON object. All embeddings must have the same length:
+
+```json
+{"name": "cancel-negation", "category": "NegationFlip", "cached_scope": {"namespace": "docs", "model": "", "prompt_hash": "", "params": {}}, "cached_query": "cancel my plan", "cached_embedding": [0.9, 0.1, 0.2], "probe_scope": {"namespace": "docs", "model": "", "prompt_hash": "", "params": {}}, "probe_query": "do not cancel my plan", "probe_embedding": [0.89, 0.12, 0.2], "expected_hit": false}
+```
+
+`category` is one of `TrueParaphrase`, `NegationFlip`, `EntityOrNumberSwap`, `ScopeMismatch` or `TopicalNearMiss`. `expected_hit` says whether the cache should return the stored answer.
+
 ---
 
 ## Use It as a Library
 
-Add `micro-rag` without pulling in `clap` or `serde_json`:
+Needs Rust 1.88 or newer. The crate is not on crates.io yet, so add it from GitHub. Turning off the default features leaves out `clap` and `serde_json`:
 
 ```toml
 [dependencies]
-micro-rag = { version = "0.2.0", default-features = false }
+micro-rag = { git = "https://github.com/tahaenasraoui-debug/micro-rag", default-features = false }
 ```
 
 ### 1. Standalone Semantic Cache (`SemanticCacheEngine`)
@@ -249,7 +257,11 @@ cargo run --release -- wal repair ./semantic_cache.wal
 cargo run --release -- wal compact ./semantic_cache.wal
 ```
 
-Prebuilt binaries for Linux (`x86_64`), Windows (`x86_64`), and macOS (`aarch64`) plus `SHA256SUMS.txt` are published via [GitHub Releases](https://github.com/tahaenasraoui-debug/micro-rag/releases/latest).
+There are no prebuilt binaries yet. To install the CLI from source:
+
+```bash
+cargo install --git https://github.com/tahaenasraoui-debug/micro-rag
+```
 
 ---
 
