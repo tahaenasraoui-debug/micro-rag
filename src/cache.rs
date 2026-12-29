@@ -362,19 +362,43 @@ const ANTONYM_PAIRS: &[(&str, &str)] = &[
     ("read", "write"),
 ];
 
-fn tokenize_lower(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.trim_matches('\'').to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect()
+const _: () = assert!(ANTONYM_PAIRS.len() <= 64);
+
+fn scan_guard_tokens(text: &str, check_negations: bool, check_antonyms: bool) -> (usize, u64, u64) {
+    let mut negations = 0usize;
+    let mut a_mask = 0u64;
+    let mut b_mask = 0u64;
+
+    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '\'') {
+        let tok = raw.trim_matches('\'');
+        if tok.is_empty() {
+            continue;
+        }
+        if check_negations
+            && NEGATION_TOKENS
+                .iter()
+                .any(|&neg| tok.eq_ignore_ascii_case(neg))
+        {
+            negations += 1;
+        }
+        if check_antonyms {
+            for (idx, &(a, b)) in ANTONYM_PAIRS.iter().enumerate() {
+                let bit = 1u64 << idx;
+                if tok.eq_ignore_ascii_case(a) {
+                    a_mask |= bit;
+                }
+                if tok.eq_ignore_ascii_case(b) {
+                    b_mask |= bit;
+                }
+            }
+        }
+    }
+    (negations, a_mask, b_mask)
 }
 
-fn negation_count(tokens: &[String]) -> usize {
-    tokens
-        .iter()
-        .filter(|t| NEGATION_TOKENS.contains(&t.as_str()))
-        .count()
+#[inline]
+fn has_quote_delim(text: &str) -> bool {
+    text.bytes().any(|b| b == b'`' || b == b'"')
 }
 
 fn extract_numeric_tokens(text: &str) -> Vec<String> {
@@ -431,42 +455,34 @@ fn extract_quoted_literals(text: &str) -> Vec<String> {
 
 impl CacheGuard for HeuristicSafetyGuard {
     fn verify(&self, query_text: &str, matched_query: &str, _similarity: f32) -> GuardVerdict {
-        let q_tokens = tokenize_lower(query_text);
-        let c_tokens = tokenize_lower(matched_query);
+        if self.check_negations || self.check_antonyms {
+            let (q_neg, q_a, q_b) =
+                scan_guard_tokens(query_text, self.check_negations, self.check_antonyms);
+            let (c_neg, c_a, c_b) =
+                scan_guard_tokens(matched_query, self.check_negations, self.check_antonyms);
 
-        if self.check_negations
-            && (negation_count(&q_tokens) % 2) != (negation_count(&c_tokens) % 2)
-        {
-            return GuardVerdict::Reject {
-                reason: GuardRejectionReason::NegationMismatch,
-            };
-        }
+            if self.check_negations && (q_neg % 2) != (c_neg % 2) {
+                return GuardVerdict::Reject {
+                    reason: GuardRejectionReason::NegationMismatch,
+                };
+            }
 
-        if self.check_antonyms {
-            let q_set: HashSet<&str> = q_tokens.iter().map(String::as_str).collect();
-            let c_set: HashSet<&str> = c_tokens.iter().map(String::as_str).collect();
-            for &(a, b) in ANTONYM_PAIRS {
-                if q_set.contains(a)
-                    && c_set.contains(b)
-                    && !c_set.contains(a)
-                    && !q_set.contains(b)
-                {
-                    return GuardVerdict::Reject {
-                        reason: GuardRejectionReason::AntonymConflict {
-                            query_term: a.to_string(),
-                            cached_term: b.to_string(),
-                        },
+            if self.check_antonyms {
+                let conflict_ab = q_a & !q_b & c_b & !c_a;
+                let conflict_ba = q_b & !q_a & c_a & !c_b;
+                let conflict = conflict_ab | conflict_ba;
+                if conflict != 0 {
+                    let idx = conflict.trailing_zeros() as usize;
+                    let (a, b) = ANTONYM_PAIRS[idx];
+                    let (query_term, cached_term) = if (conflict_ab & (1u64 << idx)) != 0 {
+                        (a, b)
+                    } else {
+                        (b, a)
                     };
-                }
-                if q_set.contains(b)
-                    && c_set.contains(a)
-                    && !c_set.contains(b)
-                    && !q_set.contains(a)
-                {
                     return GuardVerdict::Reject {
                         reason: GuardRejectionReason::AntonymConflict {
-                            query_term: b.to_string(),
-                            cached_term: a.to_string(),
+                            query_term: query_term.to_string(),
+                            cached_term: cached_term.to_string(),
                         },
                     };
                 }
@@ -474,6 +490,8 @@ impl CacheGuard for HeuristicSafetyGuard {
         }
 
         if self.check_numeric_tokens
+            && (query_text.bytes().any(|b| b.is_ascii_digit())
+                || matched_query.bytes().any(|b| b.is_ascii_digit()))
             && extract_numeric_tokens(query_text) != extract_numeric_tokens(matched_query)
         {
             return GuardVerdict::Reject {
@@ -482,6 +500,7 @@ impl CacheGuard for HeuristicSafetyGuard {
         }
 
         if self.check_quoted_literals
+            && (has_quote_delim(query_text) || has_quote_delim(matched_query))
             && extract_quoted_literals(query_text) != extract_quoted_literals(matched_query)
         {
             return GuardVerdict::Reject {
@@ -625,15 +644,22 @@ impl CacheStats {
     }
 }
 
-fn normalize_exact_key(query: &str, normalize: bool) -> String {
+fn normalize_exact_key_into(query: &str, normalize: bool, out: &mut String) {
+    out.clear();
     if !normalize {
-        return query.to_string();
+        out.push_str(query);
+        return;
     }
-    query
-        .split_whitespace()
-        .map(str::to_ascii_lowercase)
-        .collect::<Vec<String>>()
-        .join(" ")
+    let mut first = true;
+    for word in query.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        for ch in word.chars() {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -660,6 +686,7 @@ struct ScopeVecStore {
     slab: Vec<f32>,
     arena_slots: Vec<Option<usize>>,
     free_local: Vec<usize>,
+    exact_map: HashMap<String, usize>,
     live_count: usize,
     tombstones: usize,
     hnsw: Option<HnswGraph>,
@@ -683,6 +710,7 @@ impl ScopeVecStore {
             slab: Vec::new(),
             arena_slots: Vec::new(),
             free_local: Vec::new(),
+            exact_map: HashMap::new(),
             live_count: 0,
             tombstones: 0,
             hnsw,
@@ -834,9 +862,9 @@ pub struct SemanticCache {
     len: usize,
     next_entry_id: u64,
     entry_id_to_slot: HashMap<u64, usize>,
-    exact_map: HashMap<(CacheScope, String), usize>,
     scopes: HashMap<CacheScope, ScopeVecStore>,
     tag_index: HashMap<String, HashSet<usize>>,
+    exact_key_buf: String,
     unit_query_buf: Vec<f32>,
     rejected_slots_buf: Vec<usize>,
     stats: CacheStats,
@@ -858,9 +886,9 @@ impl SemanticCache {
             len: 0,
             next_entry_id: 1,
             entry_id_to_slot: HashMap::new(),
-            exact_map: HashMap::new(),
             scopes: HashMap::new(),
             tag_index: HashMap::new(),
+            exact_key_buf: String::new(),
             unit_query_buf: Vec::with_capacity(dim),
             rejected_slots_buf: Vec::new(),
             stats: CacheStats::default(),
@@ -900,11 +928,15 @@ impl SemanticCache {
     /// Counts toward `total_lookups` and `l1_exact_hits` only on a hit so callers can fall through
     /// to L2 `lookup()` on `None` without double-counting misses.
     pub fn lookup_exact(&mut self, scope: &CacheScope, query_text: &str) -> Option<CacheHit> {
-        let key = (
-            scope.clone(),
-            normalize_exact_key(query_text, self.config.normalize_exact_queries),
-        );
-        let slot = *self.exact_map.get(&key)?;
+        let slot = {
+            let store = self.scopes.get(scope)?;
+            if self.config.normalize_exact_queries {
+                normalize_exact_key_into(query_text, true, &mut self.exact_key_buf);
+                *store.exact_map.get(self.exact_key_buf.as_str())?
+            } else {
+                *store.exact_map.get(query_text)?
+            }
+        };
         let now = self.clock.now_ms();
         if self.is_slot_expired(slot, now) {
             self.remove_arena_slot(slot);
@@ -1181,7 +1213,6 @@ impl SemanticCache {
         self.tail = None;
         self.len = 0;
         self.entry_id_to_slot.clear();
-        self.exact_map.clear();
         self.scopes.clear();
         self.tag_index.clear();
     }
@@ -1231,10 +1262,18 @@ impl SemanticCache {
         let mut unit_vec = entry.query_embedding;
         l2_normalize(&mut unit_vec)?;
 
-        let exact_key = normalize_exact_key(&entry.query_text, self.config.normalize_exact_queries);
-        let map_key = (entry.scope.clone(), exact_key.clone());
+        let mut exact_key = String::with_capacity(entry.query_text.len());
+        normalize_exact_key_into(
+            &entry.query_text,
+            self.config.normalize_exact_queries,
+            &mut exact_key,
+        );
 
-        if let Some(&old_slot) = self.exact_map.get(&map_key) {
+        if let Some(old_slot) = self
+            .scopes
+            .get(&entry.scope)
+            .and_then(|store| store.exact_map.get(&exact_key).copied())
+        {
             self.remove_arena_slot(old_slot);
         }
 
@@ -1260,6 +1299,7 @@ impl SemanticCache {
             .entry(entry.scope.clone())
             .or_insert_with(|| ScopeVecStore::new(dim, backend));
         let scope_slot = store.insert_vector(arena_slot, &unit_vec, backend, &mut self.arena);
+        store.exact_map.insert(exact_key.clone(), arena_slot);
 
         let mut tags = entry.tags;
         tags.sort();
@@ -1301,7 +1341,6 @@ impl SemanticCache {
         self.len += 1;
 
         self.entry_id_to_slot.insert(entry.entry_id, arena_slot);
-        self.exact_map.insert(map_key, arena_slot);
         Ok(())
     }
 
@@ -1370,11 +1409,6 @@ impl SemanticCache {
         let entry = self.arena[arena_slot].take()?;
         self.entry_id_to_slot.remove(&entry.entry_id);
 
-        let exact_key = (entry.scope.clone(), entry.exact_key.clone());
-        if self.exact_map.get(&exact_key) == Some(&arena_slot) {
-            self.exact_map.remove(&exact_key);
-        }
-
         for tag in &entry.tags {
             if let Some(set) = self.tag_index.get_mut(tag) {
                 set.remove(&arena_slot);
@@ -1385,6 +1419,9 @@ impl SemanticCache {
         }
 
         if let Some(store) = self.scopes.get_mut(&entry.scope) {
+            if store.exact_map.get(&entry.exact_key) == Some(&arena_slot) {
+                store.exact_map.remove(&entry.exact_key);
+            }
             store.remove_slot(entry.scope_slot, &mut self.arena);
             if store.live_count == 0 {
                 self.scopes.remove(&entry.scope);
@@ -1804,5 +1841,137 @@ mod tests {
         assert!(r2.hit.is_some());
         assert_eq!(cache.unit_query_buf.as_ptr(), ptr0);
         assert_eq!(cache.unit_query_buf.capacity(), cap0);
+    }
+
+    #[test]
+    fn test_lookup_exact_reuses_key_buffer_and_matches_normalization() {
+        let scope = CacheScope::new("tenant-exact")
+            .with_model("gpt-4o-mini")
+            .with_param("temp", "0");
+        let missing = CacheScope::new("tenant-missing");
+
+        let mut cache = SemanticCache::new(CacheConfig::new(8, 3, 0.92)).unwrap();
+        cache
+            .insert(CacheInsert::new(
+                scope.clone(),
+                "How do I configure?",
+                vec![1.0, 0.0, 0.0],
+                "Edit config.toml.",
+            ))
+            .unwrap();
+
+        assert!(cache
+            .lookup_exact(&missing, "How do I configure?")
+            .is_none());
+        assert!(cache.exact_key_buf.is_empty());
+
+        let h1 = cache
+            .lookup_exact(&scope, "  HOW   do i   configure?  ")
+            .unwrap();
+        assert_eq!(h1.layer, HitLayer::L1Exact);
+        let ptr1 = cache.exact_key_buf.as_ptr();
+        let cap1 = cache.exact_key_buf.capacity();
+        assert!(cap1 > 0);
+
+        let h2 = cache.lookup_exact(&scope, "how do   I configure?").unwrap();
+        assert_eq!(h2.layer, HitLayer::L1Exact);
+        assert_eq!(cache.exact_key_buf.as_ptr(), ptr1);
+        assert_eq!(cache.exact_key_buf.capacity(), cap1);
+
+        let mut raw_cache =
+            SemanticCache::new(CacheConfig::new(8, 3, 0.92).with_normalize_exact(false)).unwrap();
+        raw_cache
+            .insert(CacheInsert::new(
+                scope.clone(),
+                "Exact Case",
+                vec![1.0, 0.0, 0.0],
+                "Matched raw.",
+            ))
+            .unwrap();
+        assert_eq!(
+            raw_cache
+                .lookup_exact(&scope, "Exact Case")
+                .map(|h| h.completion),
+            Some("Matched raw.".to_string())
+        );
+        assert!(raw_cache.exact_key_buf.is_empty());
+        assert!(raw_cache.lookup_exact(&scope, "exact case").is_none());
+    }
+
+    #[test]
+    fn test_heuristic_safety_guard_bitmask_antonyms_and_fast_paths() {
+        let guard = HeuristicSafetyGuard::default();
+
+        for (q, c, expected_q, expected_c) in [
+            ("allow traffic", "deny traffic", "allow", "deny"),
+            ("deny traffic", "allow traffic", "deny", "allow"),
+            ("ALLOW traffic", "Block traffic", "allow", "block"),
+            ("block traffic", "allow traffic", "block", "allow"),
+            ("service working", "service broken", "working", "broken"),
+            ("service failing", "service working", "failing", "working"),
+        ] {
+            assert_eq!(
+                guard.verify(q, c, 0.95),
+                GuardVerdict::Reject {
+                    reason: GuardRejectionReason::AntonymConflict {
+                        query_term: expected_q.to_string(),
+                        cached_term: expected_c.to_string(),
+                    },
+                },
+                "failed for q={q:?}, c={c:?}"
+            );
+        }
+
+        // Both sides mention both terms -> no conflict.
+        assert_eq!(
+            guard.verify(
+                "difference between allow and deny",
+                "how allow and deny rules interact",
+                0.95
+            ),
+            GuardVerdict::Allow
+        );
+
+        // Mixed-case negation mismatch.
+        assert_eq!(
+            guard.verify("DON'T delete the bucket", "delete the bucket", 0.95),
+            GuardVerdict::Reject {
+                reason: GuardRejectionReason::NegationMismatch,
+            }
+        );
+
+        // Disabling individual checks skips them cleanly.
+        let no_neg = HeuristicSafetyGuard {
+            check_negations: false,
+            ..Default::default()
+        };
+        assert_eq!(no_neg.verify("DON'T run", "run", 0.95), GuardVerdict::Allow);
+
+        let no_ant = HeuristicSafetyGuard {
+            check_antonyms: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            no_ant.verify("allow traffic", "block traffic", 0.95),
+            GuardVerdict::Allow
+        );
+
+        let no_num = HeuristicSafetyGuard {
+            check_numeric_tokens: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            no_num.verify("order #100", "order #200", 0.95),
+            GuardVerdict::Allow
+        );
+
+        let no_quote = HeuristicSafetyGuard {
+            check_quoted_literals: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            no_quote.verify("open `a.rs`", "open `b.rs`", 0.95),
+            GuardVerdict::Allow
+        );
     }
 }
