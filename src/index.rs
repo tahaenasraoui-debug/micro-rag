@@ -296,20 +296,10 @@ impl VectorIndex {
         &slab[start..start + self.dim]
     }
 
-    fn compute_norm_copy(&self, raw: &[f32]) -> Result<Option<Vec<f32>>, VectorError> {
-        if self.metric != Metric::Cosine {
-            return Ok(None);
-        }
-        let mut norm = raw.to_vec();
-        l2_normalize(&mut norm)?;
-        Ok(Some(norm))
-    }
-
     /// Inserts or updates a document. Returns `Ok(true)` if an existing record was replaced,
     /// `Ok(false)` if inserted as new.
     pub fn upsert(&mut self, record: DocumentRecord) -> Result<bool, VectorError> {
         validate_vector(&record.vector, self.dim, self.metric == Metric::Cosine)?;
-        let maybe_norm = self.compute_norm_copy(&record.vector)?;
 
         let existing_slot = self.id_to_slot.get(&record.id).copied();
         if let Some(old_slot) = existing_slot {
@@ -317,8 +307,10 @@ impl VectorIndex {
                 IndexType::Flat => {
                     let start = old_slot * self.dim;
                     self.raw_slab[start..start + self.dim].copy_from_slice(&record.vector);
-                    if let Some(norm) = maybe_norm {
-                        self.norm_slab[start..start + self.dim].copy_from_slice(&norm);
+                    if self.metric == Metric::Cosine {
+                        let norm_slice = &mut self.norm_slab[start..start + self.dim];
+                        norm_slice.copy_from_slice(&record.vector);
+                        l2_normalize(norm_slice)?;
                     }
                     self.slots[old_slot] = Some(record);
                     return Ok(true);
@@ -333,10 +325,12 @@ impl VectorIndex {
         }
 
         let new_slot = self.slots.len();
+        let start = new_slot * self.dim;
         self.id_to_slot.insert(record.id.clone(), new_slot);
         self.raw_slab.extend_from_slice(&record.vector);
-        if let Some(norm) = maybe_norm {
-            self.norm_slab.extend_from_slice(&norm);
+        if self.metric == Metric::Cosine {
+            self.norm_slab.extend_from_slice(&record.vector);
+            l2_normalize(&mut self.norm_slab[start..start + self.dim])?;
         }
         self.slots.push(Some(record));
         self.live_count += 1;
@@ -360,6 +354,18 @@ impl VectorIndex {
         let require_nonzero = self.metric == Metric::Cosine;
         for record in &records {
             validate_vector(&record.vector, self.dim, require_nonzero)?;
+        }
+        let new_count = records
+            .iter()
+            .filter(|r| !self.id_to_slot.contains_key(&r.id))
+            .count();
+        if new_count > 0 {
+            self.slots.reserve(new_count);
+            self.id_to_slot.reserve(new_count);
+            self.raw_slab.reserve(new_count * self.dim);
+            if self.metric == Metric::Cosine {
+                self.norm_slab.reserve(new_count * self.dim);
+            }
         }
         let count = records.len();
         for record in records {
@@ -488,15 +494,14 @@ impl VectorIndex {
     ) -> Vec<SearchResult> {
         let slab = self.active_slab();
         let mut results: Vec<SearchResult> = Vec::with_capacity(hits.len());
-        for &(slot, _) in hits {
+        for &(slot, dist) in hits {
             let Some(doc) = self.slots[slot].as_ref() else {
                 continue;
             };
-            let slot_vec = self.slab_slice(slab, slot);
             let score = match self.metric {
-                Metric::Cosine => cosine_unit_unchecked(query_repr, slot_vec),
-                Metric::DotProduct => dot_product_unchecked(query_repr, slot_vec),
-                Metric::Euclidean => -squared_euclidean_unchecked(query_repr, slot_vec).sqrt(),
+                Metric::Cosine => cosine_unit_unchecked(query_repr, self.slab_slice(slab, slot)),
+                Metric::DotProduct => -dist,
+                Metric::Euclidean => -dist.max(0.0).sqrt(),
             };
             results.push(SearchResult {
                 id: doc.id.clone(),
@@ -509,12 +514,19 @@ impl VectorIndex {
         results
     }
 
-    fn search_flat_inner<F>(&self, query_repr: &[f32], k: usize, predicate: &F) -> Vec<SearchResult>
+    fn scan_flat_top_k<F, S>(
+        &self,
+        query_repr: &[f32],
+        k: usize,
+        predicate: &F,
+        score_fn: S,
+    ) -> BinaryHeap<ScoredItem>
     where
         F: Fn(&DocumentRecord) -> bool,
+        S: Fn(&[f32], &[f32]) -> f32,
     {
         let slab = self.active_slab();
-        let mut heap: BinaryHeap<ScoredItem> = BinaryHeap::with_capacity(k + 1);
+        let mut heap: BinaryHeap<ScoredItem> = BinaryHeap::with_capacity(k);
 
         for (slot, maybe_doc) in self.slots.iter().enumerate() {
             let Some(doc) = maybe_doc.as_ref() else {
@@ -523,20 +535,35 @@ impl VectorIndex {
             if !predicate(doc) {
                 continue;
             }
-            let slot_vec = self.slab_slice(slab, slot);
-            let score = match self.metric {
-                Metric::Cosine => cosine_unit_unchecked(query_repr, slot_vec),
-                Metric::DotProduct => dot_product_unchecked(query_repr, slot_vec),
-                Metric::Euclidean => -squared_euclidean_unchecked(query_repr, slot_vec),
-            };
-            heap.push(ScoredItem {
+            let score = score_fn(query_repr, self.slab_slice(slab, slot));
+            let item = ScoredItem {
                 score,
                 slot_idx: slot,
-            });
-            if heap.len() > k {
-                heap.pop();
+            };
+            if heap.len() < k {
+                heap.push(item);
+            } else if let Some(mut worst) = heap.peek_mut() {
+                if item < *worst {
+                    *worst = item;
+                }
             }
         }
+        heap
+    }
+
+    fn search_flat_inner<F>(&self, query_repr: &[f32], k: usize, predicate: &F) -> Vec<SearchResult>
+    where
+        F: Fn(&DocumentRecord) -> bool,
+    {
+        let mut heap = match self.metric {
+            Metric::Cosine => self.scan_flat_top_k(query_repr, k, predicate, cosine_unit_unchecked),
+            Metric::DotProduct => {
+                self.scan_flat_top_k(query_repr, k, predicate, dot_product_unchecked)
+            }
+            Metric::Euclidean => self.scan_flat_top_k(query_repr, k, predicate, |q, v| {
+                -squared_euclidean_unchecked(q, v)
+            }),
+        };
 
         let mut results: Vec<SearchResult> = Vec::with_capacity(heap.len());
         while let Some(item) = heap.pop() {
@@ -785,5 +812,119 @@ mod tests {
         idx.set_auto_compact_tombstone_ratio(Some(0.25)).unwrap();
         assert_eq!(idx.tombstone_count(), 0);
         assert_eq!(idx.len(), 2);
+    }
+
+    #[test]
+    fn test_flat_search_top_k_peek_mut_exact_ordering_and_ties() {
+        let dim = 8;
+        let query = vec![1.0, 0.5, -0.25, 0.1, 0.0, 0.2, -0.1, 0.3];
+        let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_f32 = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let val = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            ((val >> 40) as f32 / (1_u64 << 24) as f32) * 2.0 - 1.0
+        };
+
+        let mut docs: Vec<DocumentRecord> = Vec::with_capacity(48);
+        for i in 0..45 {
+            let v: Vec<f32> = (0..dim).map(|_| next_f32() * 0.6).collect();
+            docs.push(DocumentRecord {
+                id: format!("doc_{i:02}"),
+                vector: v,
+                text: String::new(),
+                metadata: BTreeMap::new(),
+            });
+        }
+        // Three identical vectors matching `query` exactly so all 3 land in top-5 and tie-break by ID.
+        for tie_id in ["tie_c", "tie_a", "tie_b"] {
+            docs.push(DocumentRecord {
+                id: tie_id.into(),
+                vector: query.clone(),
+                text: String::new(),
+                metadata: BTreeMap::new(),
+            });
+        }
+
+        for metric in [Metric::Cosine, Metric::DotProduct, Metric::Euclidean] {
+            let mut idx = VectorIndex::new(dim, metric, IndexType::Flat).unwrap();
+            idx.upsert_batch(docs.clone()).unwrap();
+
+            let got = idx.search(&query, 5).unwrap();
+            let mut expected: Vec<(String, f32)> = docs
+                .iter()
+                .map(|d| (d.id.clone(), metric.score(&query, &d.vector).unwrap()))
+                .collect();
+            expected.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            expected.truncate(5);
+
+            assert_eq!(got.len(), 5);
+            assert_eq!(got[0].id, "tie_a");
+            assert_eq!(got[1].id, "tie_b");
+            assert_eq!(got[2].id, "tie_c");
+            for (actual, (exp_id, exp_score)) in got.iter().zip(expected.iter()) {
+                assert_eq!(actual.id, *exp_id, "metric={metric:?}");
+                assert!(
+                    (actual.score - exp_score).abs() < 1e-5,
+                    "metric={metric:?}, id={exp_id}: got {}, expected {}",
+                    actual.score,
+                    exp_score
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_cosine_upsert_and_batch_normalize_in_place() {
+        use crate::math::l2_normalized_copy;
+
+        let dim = 4;
+        let mut idx = VectorIndex::new(dim, Metric::Cosine, IndexType::Flat).unwrap();
+        let records: Vec<DocumentRecord> = (0..16)
+            .map(|i| {
+                let scale = (i + 1) as f32 * 3.5;
+                DocumentRecord {
+                    id: format!("u_{i}"),
+                    vector: vec![scale, (i as f32) * 0.75, -0.5 * scale, 1.25],
+                    text: format!("v1_{i}"),
+                    metadata: BTreeMap::new(),
+                }
+            })
+            .collect();
+
+        assert_eq!(idx.upsert_batch(records.clone()).unwrap(), 16);
+        for (slot, rec) in records.iter().enumerate() {
+            let start = slot * dim;
+            assert_eq!(&idx.raw_slab[start..start + dim], rec.vector.as_slice());
+            let expected_norm = l2_normalized_copy(&rec.vector).unwrap();
+            for (a, b) in idx.norm_slab[start..start + dim]
+                .iter()
+                .zip(expected_norm.iter())
+            {
+                assert!((a - b).abs() < 1e-6);
+            }
+        }
+
+        // Update existing ID in place with a new unnormalized vector
+        let new_vec = vec![0.0, 12.0, 0.0, 16.0];
+        let expected_new_norm = l2_normalized_copy(&new_vec).unwrap();
+        assert!(idx
+            .upsert(DocumentRecord {
+                id: "u_0".into(),
+                vector: new_vec.clone(),
+                text: "v2_0".into(),
+                metadata: BTreeMap::new(),
+            })
+            .unwrap());
+        assert_eq!(&idx.raw_slab[0..dim], new_vec.as_slice());
+        for (a, b) in idx.norm_slab[0..dim].iter().zip(expected_new_norm.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+
+        let top = idx.search(&[0.0, 3.0, 0.0, 4.0], 1).unwrap();
+        assert_eq!(top[0].id, "u_0");
+        assert_eq!(top[0].text, "v2_0");
+        assert!((top[0].score - 1.0).abs() < 1e-5);
     }
 }
