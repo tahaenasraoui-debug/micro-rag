@@ -76,14 +76,40 @@ pub fn validate_finite(v: &[f32]) -> Result<(), VectorError> {
     Ok(())
 }
 
-/// Validates dimension equality, finiteness, and optionally non-zero L2 norm in `f64` precision.
-/// Using `f64` avoids rejecting legitimate small-magnitude vectors while avoiding `f32` overflow.
+/// 4-way unrolled `f64` sum of squares. Because `(f32::MAX as f64)^2` cannot overflow `f64`
+/// and `(f32::from_bits(1) as f64)^2` cannot underflow `f64`, the result is non-finite iff at
+/// least one element is `NaN` or `±inf`.
 #[inline]
-pub fn validate_vector(
-    v: &[f32],
-    expected_dim: usize,
-    require_nonzero: bool,
-) -> Result<(), VectorError> {
+fn norm_sq_f64(v: &[f32]) -> f64 {
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+
+    let (chunks, rem) = v.as_chunks::<4>();
+    for c in chunks {
+        let x0 = c[0] as f64;
+        let x1 = c[1] as f64;
+        let x2 = c[2] as f64;
+        let x3 = c[3] as f64;
+        s0 += x0 * x0;
+        s1 += x1 * x1;
+        s2 += x2 * x2;
+        s3 += x3 * x3;
+    }
+
+    let mut total = (s0 + s1) + (s2 + s3);
+    for &x in rem {
+        let xf = x as f64;
+        total += xf * xf;
+    }
+    total
+}
+
+/// Validates dimension equality, finiteness, and non-zero L2 norm in a single `f64` pass,
+/// returning `norm_sq` so callers can normalize immediately without rescanning.
+#[inline]
+pub(crate) fn validate_nonzero_norm_sq(v: &[f32], expected_dim: usize) -> Result<f64, VectorError> {
     if expected_dim == 0 {
         return Err(VectorError::EmptyVector);
     }
@@ -93,14 +119,65 @@ pub fn validate_vector(
             actual: v.len(),
         });
     }
-    validate_finite(v)?;
-    if require_nonzero {
-        let norm_sq: f64 = v.iter().map(|&x| (x as f64) * (x as f64)).sum();
-        if norm_sq == 0.0 || !norm_sq.is_finite() {
-            return Err(VectorError::ZeroMagnitudeVector);
-        }
+    let norm_sq = norm_sq_f64(v);
+    if !norm_sq.is_finite() {
+        return Err(VectorError::NonFiniteValue);
     }
-    Ok(())
+    if norm_sq == 0.0 {
+        return Err(VectorError::ZeroMagnitudeVector);
+    }
+    Ok(norm_sq)
+}
+
+#[inline]
+pub(crate) fn scale_in_place(v: &mut [f32], inv_norm: f64) {
+    for x in v.iter_mut() {
+        *x = ((*x as f64) * inv_norm) as f32;
+    }
+}
+
+#[inline]
+pub(crate) fn scale_copy_into_vec(src: &[f32], inv_norm: f64, dst: &mut Vec<f32>) {
+    dst.clear();
+    dst.reserve(src.len());
+    dst.extend(src.iter().map(|&x| ((x as f64) * inv_norm) as f32));
+}
+
+#[inline]
+pub(crate) fn scale_append_into_vec(src: &[f32], inv_norm: f64, dst: &mut Vec<f32>) {
+    dst.reserve(src.len());
+    dst.extend(src.iter().map(|&x| ((x as f64) * inv_norm) as f32));
+}
+
+#[inline]
+pub(crate) fn scale_copy_into_slice(src: &[f32], inv_norm: f64, dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    for (d, &x) in dst.iter_mut().zip(src.iter()) {
+        *d = ((x as f64) * inv_norm) as f32;
+    }
+}
+
+/// Validates dimension equality, finiteness, and optionally non-zero L2 norm in `f64` precision.
+/// Using `f64` avoids rejecting legitimate small-magnitude vectors while avoiding `f32` overflow.
+#[inline]
+pub fn validate_vector(
+    v: &[f32],
+    expected_dim: usize,
+    require_nonzero: bool,
+) -> Result<(), VectorError> {
+    if require_nonzero {
+        return validate_nonzero_norm_sq(v, expected_dim).map(|_| ());
+    }
+    if expected_dim == 0 {
+        return Err(VectorError::EmptyVector);
+    }
+    if v.len() != expected_dim {
+        return Err(VectorError::DimensionMismatch {
+            expected: expected_dim,
+            actual: v.len(),
+        });
+    }
+    validate_finite(v)
 }
 
 /// Unchecked 8-way unrolled inner product for pre-validated same-length slices.
@@ -208,18 +285,53 @@ pub fn euclidean_distance(a: &[f32], b: &[f32]) -> Result<f32, VectorError> {
     Ok(squared_euclidean_distance(a, b)?.sqrt())
 }
 
-/// Computes the cosine similarity in `[-1.0, 1.0]` using `f64` norm accumulation.
+/// Computes the cosine similarity in `[-1.0, 1.0]` in a single 4-way unrolled `f64` pass.
 #[inline]
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f32, VectorError> {
     validate_dimensions(a, b)?;
-    validate_finite(a)?;
-    validate_finite(b)?;
 
-    let mut dot = 0.0_f64;
-    let mut norm_a = 0.0_f64;
-    let mut norm_b = 0.0_f64;
+    let mut d0 = 0.0_f64;
+    let mut d1 = 0.0_f64;
+    let mut d2 = 0.0_f64;
+    let mut d3 = 0.0_f64;
+    let mut na0 = 0.0_f64;
+    let mut na1 = 0.0_f64;
+    let mut na2 = 0.0_f64;
+    let mut na3 = 0.0_f64;
+    let mut nb0 = 0.0_f64;
+    let mut nb1 = 0.0_f64;
+    let mut nb2 = 0.0_f64;
+    let mut nb3 = 0.0_f64;
 
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    let (ca, ra) = a.as_chunks::<4>();
+    let (cb, rb) = b.as_chunks::<4>();
+    for (xa, xb) in ca.iter().zip(cb.iter()) {
+        let a0 = xa[0] as f64;
+        let a1 = xa[1] as f64;
+        let a2 = xa[2] as f64;
+        let a3 = xa[3] as f64;
+        let b0 = xb[0] as f64;
+        let b1 = xb[1] as f64;
+        let b2 = xb[2] as f64;
+        let b3 = xb[3] as f64;
+        d0 += a0 * b0;
+        d1 += a1 * b1;
+        d2 += a2 * b2;
+        d3 += a3 * b3;
+        na0 += a0 * a0;
+        na1 += a1 * a1;
+        na2 += a2 * a2;
+        na3 += a3 * a3;
+        nb0 += b0 * b0;
+        nb1 += b1 * b1;
+        nb2 += b2 * b2;
+        nb3 += b3 * b3;
+    }
+
+    let mut dot = (d0 + d1) + (d2 + d3);
+    let mut norm_a = (na0 + na1) + (na2 + na3);
+    let mut norm_b = (nb0 + nb1) + (nb2 + nb3);
+    for (&x, &y) in ra.iter().zip(rb.iter()) {
         let xf = x as f64;
         let yf = y as f64;
         dot += xf * yf;
@@ -227,7 +339,10 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f32, VectorError> {
         norm_b += yf * yf;
     }
 
-    if norm_a == 0.0 || norm_b == 0.0 || !norm_a.is_finite() || !norm_b.is_finite() {
+    if !norm_a.is_finite() || !norm_b.is_finite() {
+        return Err(VectorError::NonFiniteValue);
+    }
+    if norm_a == 0.0 || norm_b == 0.0 {
         return Err(VectorError::ZeroMagnitudeVector);
     }
 
@@ -235,27 +350,36 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f32, VectorError> {
     Ok(similarity.clamp(-1.0, 1.0))
 }
 
-/// Normalizes a vector in-place to unit L2 length using `f64` norm accumulation.
+/// Normalizes a vector in-place to unit L2 length using a single `f64` norm+finiteness pass.
 pub fn l2_normalize(v: &mut [f32]) -> Result<(), VectorError> {
     if v.is_empty() {
         return Err(VectorError::EmptyVector);
     }
-    validate_finite(v)?;
-    let norm_sq: f64 = v.iter().map(|&x| (x as f64) * (x as f64)).sum();
-    if norm_sq == 0.0 || !norm_sq.is_finite() {
+    let norm_sq = norm_sq_f64(v);
+    if !norm_sq.is_finite() {
+        return Err(VectorError::NonFiniteValue);
+    }
+    if norm_sq == 0.0 {
         return Err(VectorError::ZeroMagnitudeVector);
     }
-    let inv_norm = 1.0 / norm_sq.sqrt();
-    for x in v.iter_mut() {
-        *x = ((*x as f64) * inv_norm) as f32;
-    }
+    scale_in_place(v, 1.0 / norm_sq.sqrt());
     Ok(())
 }
 
 /// Returns a unit-L2-normalized copy of `v`.
 pub fn l2_normalized_copy(v: &[f32]) -> Result<Vec<f32>, VectorError> {
-    let mut out = v.to_vec();
-    l2_normalize(&mut out)?;
+    if v.is_empty() {
+        return Err(VectorError::EmptyVector);
+    }
+    let norm_sq = norm_sq_f64(v);
+    if !norm_sq.is_finite() {
+        return Err(VectorError::NonFiniteValue);
+    }
+    if norm_sq == 0.0 {
+        return Err(VectorError::ZeroMagnitudeVector);
+    }
+    let mut out = Vec::with_capacity(v.len());
+    scale_copy_into_vec(v, 1.0 / norm_sq.sqrt(), &mut out);
     Ok(out)
 }
 
@@ -386,5 +510,57 @@ mod tests {
             let mut to_norm = bad.clone();
             assert_eq!(l2_normalize(&mut to_norm), Err(VectorError::NonFiniteValue));
         }
+    }
+
+    #[test]
+    fn test_single_pass_norm_and_cosine_non_finite_lanes_and_extremes() {
+        for len in [1usize, 3, 4, 5, 7, 8, 9, 13] {
+            let valid = vec![1.0_f32; len];
+            for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                for pos in 0..len {
+                    let mut v = vec![0.5_f32; len];
+                    v[pos] = bad_val;
+                    assert_eq!(
+                        validate_nonzero_norm_sq(&v, len),
+                        Err(VectorError::NonFiniteValue),
+                        "len={len}, pos={pos}, bad_val={bad_val}"
+                    );
+                    let mut to_norm = v.clone();
+                    assert_eq!(l2_normalize(&mut to_norm), Err(VectorError::NonFiniteValue));
+                    assert_eq!(l2_normalized_copy(&v), Err(VectorError::NonFiniteValue));
+                    assert_eq!(
+                        cosine_similarity(&v, &valid),
+                        Err(VectorError::NonFiniteValue)
+                    );
+                    assert_eq!(
+                        cosine_similarity(&valid, &v),
+                        Err(VectorError::NonFiniteValue)
+                    );
+                }
+            }
+        }
+
+        // NonFiniteValue must take precedence over ZeroMagnitudeVector.
+        assert_eq!(
+            cosine_similarity(&[0.0; 5], &[0.0, 0.0, 0.0, 0.0, f32::NAN]),
+            Err(VectorError::NonFiniteValue)
+        );
+        assert_eq!(
+            validate_nonzero_norm_sq(&[0.0, 0.0, 0.0, 0.0, f32::INFINITY], 5),
+            Err(VectorError::NonFiniteValue)
+        );
+
+        // Extreme finite values (smallest positive subnormal and f32::MAX) stay finite and unit-normalize.
+        let subnormal = vec![f32::from_bits(1), 0.0, 0.0, 0.0, f32::from_bits(1)];
+        let ns_sub = validate_nonzero_norm_sq(&subnormal, 5).unwrap();
+        assert!(ns_sub.is_finite() && ns_sub > 0.0);
+        let unit_sub = l2_normalized_copy(&subnormal).unwrap();
+        assert!((dot_product_unchecked(&unit_sub, &unit_sub) - 1.0).abs() < 1e-6);
+
+        let max_vec = vec![f32::MAX, f32::MAX, 0.0, 0.0, f32::MAX];
+        let ns_max = validate_nonzero_norm_sq(&max_vec, 5).unwrap();
+        assert!(ns_max.is_finite() && ns_max > 0.0);
+        let unit_max = l2_normalized_copy(&max_vec).unwrap();
+        assert!((dot_product_unchecked(&unit_max, &unit_max) - 1.0).abs() < 1e-6);
     }
 }

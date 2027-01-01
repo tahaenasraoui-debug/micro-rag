@@ -1,7 +1,8 @@
 use crate::hnsw::{HnswConfig, HnswGraph};
 use crate::math::{
-    cosine_unit_unchecked, dot_product_unchecked, l2_normalize, squared_euclidean_unchecked,
-    validate_vector, Metric, VectorError,
+    cosine_unit_unchecked, dot_product_unchecked, scale_append_into_vec, scale_copy_into_slice,
+    scale_copy_into_vec, squared_euclidean_unchecked, validate_nonzero_norm_sq, validate_vector,
+    Metric, VectorError,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -299,7 +300,12 @@ impl VectorIndex {
     /// Inserts or updates a document. Returns `Ok(true)` if an existing record was replaced,
     /// `Ok(false)` if inserted as new.
     pub fn upsert(&mut self, record: DocumentRecord) -> Result<bool, VectorError> {
-        validate_vector(&record.vector, self.dim, self.metric == Metric::Cosine)?;
+        let cosine_inv_norm = if self.metric == Metric::Cosine {
+            Some(1.0 / validate_nonzero_norm_sq(&record.vector, self.dim)?.sqrt())
+        } else {
+            validate_vector(&record.vector, self.dim, false)?;
+            None
+        };
 
         let existing_slot = self.id_to_slot.get(&record.id).copied();
         if let Some(old_slot) = existing_slot {
@@ -307,10 +313,12 @@ impl VectorIndex {
                 IndexType::Flat => {
                     let start = old_slot * self.dim;
                     self.raw_slab[start..start + self.dim].copy_from_slice(&record.vector);
-                    if self.metric == Metric::Cosine {
-                        let norm_slice = &mut self.norm_slab[start..start + self.dim];
-                        norm_slice.copy_from_slice(&record.vector);
-                        l2_normalize(norm_slice)?;
+                    if let Some(inv_norm) = cosine_inv_norm {
+                        scale_copy_into_slice(
+                            &record.vector,
+                            inv_norm,
+                            &mut self.norm_slab[start..start + self.dim],
+                        );
                     }
                     self.slots[old_slot] = Some(record);
                     return Ok(true);
@@ -325,12 +333,10 @@ impl VectorIndex {
         }
 
         let new_slot = self.slots.len();
-        let start = new_slot * self.dim;
         self.id_to_slot.insert(record.id.clone(), new_slot);
         self.raw_slab.extend_from_slice(&record.vector);
-        if self.metric == Metric::Cosine {
-            self.norm_slab.extend_from_slice(&record.vector);
-            l2_normalize(&mut self.norm_slab[start..start + self.dim])?;
+        if let Some(inv_norm) = cosine_inv_norm {
+            scale_append_into_vec(&record.vector, inv_norm, &mut self.norm_slab);
         }
         self.slots.push(Some(record));
         self.live_count += 1;
@@ -442,28 +448,30 @@ impl VectorIndex {
     where
         F: Fn(&DocumentRecord) -> bool,
     {
-        validate_vector(query, self.dim, self.metric == Metric::Cosine)?;
-        if k == 0 || self.live_count == 0 {
-            return Ok(Vec::new());
-        }
-
         if self.metric == Metric::Cosine {
+            let norm_sq = validate_nonzero_norm_sq(query, self.dim)?;
+            if k == 0 || self.live_count == 0 {
+                return Ok(Vec::new());
+            }
+            let inv_norm = 1.0 / norm_sq.sqrt();
             return QUERY_NORM_BUF.with(|cell| match cell.try_borrow_mut() {
                 Ok(mut buf) => {
-                    buf.clear();
-                    buf.extend_from_slice(query);
-                    l2_normalize(&mut buf)?;
+                    scale_copy_into_vec(query, inv_norm, &mut buf);
                     Ok(self.search_prepared(&buf, k, &predicate))
                 }
                 Err(_) => {
                     // Re-entrant search invoked from inside `predicate`: fall back safely.
-                    let mut buf = query.to_vec();
-                    l2_normalize(&mut buf)?;
+                    let mut buf = Vec::with_capacity(query.len());
+                    scale_copy_into_vec(query, inv_norm, &mut buf);
                     Ok(self.search_prepared(&buf, k, &predicate))
                 }
             });
         }
 
+        validate_vector(query, self.dim, false)?;
+        if k == 0 || self.live_count == 0 {
+            return Ok(Vec::new());
+        }
         Ok(self.search_prepared(query, k, &predicate))
     }
 

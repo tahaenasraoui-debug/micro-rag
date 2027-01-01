@@ -1,5 +1,8 @@
 use crate::hnsw::{HnswConfig, HnswGraph};
-use crate::math::{cosine_unit_unchecked, l2_normalize, validate_vector, Metric, VectorError};
+use crate::math::{
+    cosine_unit_unchecked, scale_copy_into_vec, scale_in_place, validate_nonzero_norm_sq, Metric,
+    VectorError,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -973,7 +976,7 @@ impl SemanticCache {
         query_text: &str,
         embedding: &[f32],
     ) -> Result<CacheLookup, CacheError> {
-        validate_vector(embedding, self.config.dim, true)?;
+        let norm_sq = validate_nonzero_norm_sq(embedding, self.config.dim)?;
 
         if let Some(hit) = self.lookup_exact(scope, query_text) {
             return Ok(CacheLookup {
@@ -994,9 +997,7 @@ impl SemanticCache {
             });
         }
 
-        self.unit_query_buf.clear();
-        self.unit_query_buf.extend_from_slice(embedding);
-        l2_normalize(&mut self.unit_query_buf)?;
+        scale_copy_into_vec(embedding, 1.0 / norm_sq.sqrt(), &mut self.unit_query_buf);
 
         let now = self.clock.now_ms();
         let probe_limit = self.config.candidate_probe_k;
@@ -1108,7 +1109,7 @@ impl SemanticCache {
     /// Inserts a cache entry directly without rescanning existing vectors,
     /// replacing any existing exact-key entry in the same scope and enforcing LRU capacity.
     pub fn insert(&mut self, item: CacheInsert) -> Result<u64, CacheError> {
-        validate_vector(&item.query_embedding, self.config.dim, true)?;
+        let norm_sq = validate_nonzero_norm_sq(&item.query_embedding, self.config.dim)?;
         let now = self.clock.now_ms();
         let ttl = item.ttl.or(self.config.default_ttl);
         let expires_at_ms = ttl.map(|d| now.saturating_add(d.as_millis() as u64));
@@ -1116,18 +1117,21 @@ impl SemanticCache {
         let entry_id = self.next_entry_id;
         self.next_entry_id += 1;
 
-        self.insert_internal(PersistedCacheEntry {
-            entry_id,
-            scope: item.scope,
-            query_text: item.query_text,
-            query_embedding: item.query_embedding,
-            completion: item.completion,
-            tags: item.tags,
-            usage: item.usage,
-            created_at_ms: now,
-            expires_at_ms,
-            hits: 0,
-        })?;
+        self.insert_internal(
+            PersistedCacheEntry {
+                entry_id,
+                scope: item.scope,
+                query_text: item.query_text,
+                query_embedding: item.query_embedding,
+                completion: item.completion,
+                tags: item.tags,
+                usage: item.usage,
+                created_at_ms: now,
+                expires_at_ms,
+                hits: 0,
+            },
+            1.0 / norm_sq.sqrt(),
+        );
 
         Ok(entry_id)
     }
@@ -1248,19 +1252,20 @@ impl SemanticCache {
 
     /// Restores a persisted cache entry during WAL replay, skipping if already expired.
     pub fn restore_entry(&mut self, entry: PersistedCacheEntry) -> Result<(), CacheError> {
-        validate_vector(&entry.query_embedding, self.config.dim, true)?;
+        let norm_sq = validate_nonzero_norm_sq(&entry.query_embedding, self.config.dim)?;
         let now = self.clock.now_ms();
         if entry.expires_at_ms.is_some_and(|exp| now >= exp) {
             self.next_entry_id = self.next_entry_id.max(entry.entry_id + 1);
             return Ok(());
         }
         self.next_entry_id = self.next_entry_id.max(entry.entry_id + 1);
-        self.insert_internal(entry)
+        self.insert_internal(entry, 1.0 / norm_sq.sqrt());
+        Ok(())
     }
 
-    fn insert_internal(&mut self, entry: PersistedCacheEntry) -> Result<(), CacheError> {
+    fn insert_internal(&mut self, entry: PersistedCacheEntry, inv_norm: f64) {
         let mut unit_vec = entry.query_embedding;
-        l2_normalize(&mut unit_vec)?;
+        scale_in_place(&mut unit_vec, inv_norm);
 
         let mut exact_key = String::with_capacity(entry.query_text.len());
         normalize_exact_key_into(
@@ -1341,7 +1346,6 @@ impl SemanticCache {
         self.len += 1;
 
         self.entry_id_to_slot.insert(entry.entry_id, arena_slot);
-        Ok(())
     }
 
     fn is_slot_expired(&self, slot: usize, now_ms: u64) -> bool {
